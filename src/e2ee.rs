@@ -242,11 +242,37 @@ pub enum VerifyAction {
 /// Ask our other devices to verify this one.
 pub async fn request_self_verification(client: &Client) -> Result<VerificationRequest> {
     let user = client.user_id().context("not logged in")?;
+    // Ask the server: the local list of our devices can miss one that was
+    // just logged in (it would never get the request).
     let identity = client
         .encryption()
-        .get_user_identity(user)
+        .request_user_identity(user)
         .await?
         .context("encryption isn't set up for this account yet")?;
+    // The request only goes to devices that are already verified, and the
+    // new device is the one that asks. Say so instead of waiting forever.
+    let me = client.device_id().context("not logged in")?;
+    let devices = client.encryption().get_user_devices(user).await?;
+    let this_verified = devices
+        .get(me)
+        .is_some_and(|d| d.is_cross_signed_by_owner());
+    let others_verified = devices
+        .devices()
+        .filter(|d| d.device_id() != me && d.is_cross_signed_by_owner())
+        .count();
+    if this_verified {
+        anyhow::bail!(
+            "this device is already verified. Start the verification on the new \
+             device; here, wait for its request (truematrix verify --wait, or \
+             just keep the interface open)"
+        );
+    }
+    if others_verified == 0 {
+        anyhow::bail!(
+            "none of your other devices is verified, so none can confirm this one. \
+             Use your recovery key instead (truematrix encryption recover, or C-x e)"
+        );
+    }
     identity
         .request_verification()
         .await

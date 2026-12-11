@@ -155,7 +155,7 @@ pub async fn send(session: &Session, room: &str, message: &str) -> Result<()> {
 ///
 /// Lines whose event later changes (edit, decryption, redaction, local echo
 /// confirmed) are printed again, marked with `~`.
-pub async fn tail(session: &Session, room: &str, history: u16) -> Result<()> {
+pub async fn tail(session: &Session, room: &str, history: u16, follow: bool) -> Result<()> {
     let sync = start_sync(session).await?;
     let room = find_room(session, room).await?;
     let timeline = room.timeline().await.context("opening timeline")?;
@@ -172,6 +172,31 @@ pub async fn tail(session: &Session, room: &str, history: u16) -> Result<()> {
         .user_id()
         .context("not logged in")?
         .to_owned();
+    if !follow {
+        // Print once things have settled (late decryptions, edits): after
+        // 2 s without changes, 15 s at most.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let quiet = tokio::time::sleep(std::time::Duration::from_secs(2));
+            tokio::select! {
+                diffs = stream.next() => {
+                    let Some(diffs) = diffs else { break };
+                    for diff in diffs {
+                        diff.apply(&mut items);
+                    }
+                }
+                _ = quiet => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        for item in items.iter() {
+            if let Some(ev) = item.as_event() {
+                println!("  {}", render::plain_line(&render::event(ev, &me)));
+            }
+        }
+        stop_sync(&sync).await;
+        return Ok(());
+    }
     let mut printed: HashMap<String, String> = HashMap::new();
     let mut print_new = |items: &matrix_sdk_ui::eyeball_im::Vector<_>| {
         for item in items.iter() {

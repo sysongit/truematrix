@@ -105,6 +105,9 @@ enum Command {
         /// How many past events to load first.
         #[arg(short = 'n', long, default_value_t = 20)]
         history: u16,
+        /// Print the messages and exit instead of following new ones.
+        #[arg(long)]
+        no_follow: bool,
     },
 }
 
@@ -131,10 +134,13 @@ pub enum EncryptionAction {
 /// expected and shown to the user in a better way anyway:
 /// - every non-2xx response (e.g. 404 while secret storage isn't set up);
 /// - undecryptable messages (the timeline says why);
-/// - rooms whose version we haven't learned yet, latest-event bookkeeping.
+/// - rooms whose version we haven't learned yet, latest-event bookkeeping;
+/// - "own device might have been deleted": a new device looking itself up
+///   before its keys reach the server; "no avatar changes": bookkeeping.
 const DEFAULT_LOG_FILTER: &str = "warn,matrix_sdk::http_client=off,\
     matrix_sdk_crypto::machine=error,matrix_sdk::event_cache=error,\
-    matrix_sdk_base::room::room_info=error,matrix_sdk::latest_events=off";
+    matrix_sdk_base::room::room_info=error,matrix_sdk::latest_events=off,\
+    matrix_sdk_crypto::identities::manager=error,matrix_sdk_ui::timeline::tasks=error";
 
 fn log_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -277,7 +283,11 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Rooms => commands::rooms(&session).await,
                 Command::Join { room } => commands::join(&session, &room).await,
                 Command::Send { room, message } => commands::send(&session, &room, &message).await,
-                Command::Tail { room, history } => commands::tail(&session, &room, history).await,
+                Command::Tail {
+                    room,
+                    history,
+                    no_follow,
+                } => commands::tail(&session, &room, history, !no_follow).await,
                 Command::ServerInfo { .. } | Command::Login { .. } => unreachable!(),
             }
         }

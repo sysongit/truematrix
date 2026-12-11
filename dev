@@ -26,6 +26,8 @@ usage: ./dev <command> [args...]
   run [args]        debug-build and run truematrix in the container
   shell             interactive shell in the dev container
   cargo <args>      any cargo command
+  e2e [test...]     end-to-end tests against a fresh throwaway server
+                    (all by default; names are in tests/e2e.sh)
   pod up|down|logs|reset
                     local tuwunel test homeserver on 127.0.0.1:${HS_PORT}
 
@@ -72,9 +74,43 @@ in_container() {
         "$IMAGE" "$@"
 }
 
+# End-to-end tests: a fresh tuwunel (empty database, gone afterwards) and the
+# dev container side by side in their own pod, so they meet on 127.0.0.1:8008
+# without touching the `pod up` server or the host's ports.
+E2E_POD="truematrix-e2e"
+e2e_cmd() {
+    ensure_image
+    in_container cargo build --locked
+    podman pod rm -f "$E2E_POD" >/dev/null 2>&1 || true
+    trap 'podman pod rm -f "$E2E_POD" >/dev/null 2>&1 || true' EXIT
+    podman pod create --name "$E2E_POD" >/dev/null
+    podman run -d --pod "$E2E_POD" --name "$E2E_POD-tuwunel" \
+        --security-opt label=disable \
+        -v "$ROOT/container/tuwunel-test.toml:/etc/tuwunel.toml:ro" \
+        --tmpfs /var/lib/tuwunel \
+        -e TUWUNEL_CONFIG=/etc/tuwunel.toml \
+        "$HS_IMAGE" >/dev/null
+    local tty_flags=(-i)
+    if [[ -t 0 && -t 1 ]]; then tty_flags=(-it); fi
+    podman run --rm "${tty_flags[@]}" --pod "$E2E_POD" \
+        --security-opt label=disable \
+        -v "$ROOT:/work" \
+        -e TRUEMATRIX_BIN="/work/target/$TARGET/debug/truematrix" \
+        --name "$E2E_POD-tests" \
+        -e E2E_KEEP="${E2E_KEEP:-}" -e E2E_PAUSE="${E2E_PAUSE:-}" \
+        "$IMAGE" bash /work/tests/e2e.sh "$@"
+}
+
 pod_cmd() {
     case "${1:-}" in
         up)
+            # Recreate it if the project folder moved (its config is mounted).
+            if podman container exists "$HS_CONTAINER" &&
+                ! podman inspect "$HS_CONTAINER" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' |
+                    grep -qxF "$ROOT/container/tuwunel-test.toml"; then
+                echo "project folder moved; recreating the test server (accounts are kept)"
+                podman pod rm -f "$POD" >/dev/null
+            fi
             if podman container exists "$HS_CONTAINER"; then
                 podman start "$HS_CONTAINER" >/dev/null
             else
@@ -130,6 +166,7 @@ case "$cmd" in
     shell)  in_container sh "$@" ;;
     cargo)  in_container cargo "$@" ;;
     pod)    pod_cmd "$@" ;;
+    e2e)    e2e_cmd "$@" ;;
     ""|-h|--help|help) usage ;;
     *)      usage; exit 1 ;;
 esac

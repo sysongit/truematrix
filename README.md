@@ -84,6 +84,7 @@ truematrix rooms
 truematrix join '#room:example.org'
 truematrix send 'Room name' 'Hello **world**'    # markdown
 truematrix tail '#room:example.org' -n 50        # history, then follow (Ctrl-C)
+truematrix tail '#room:example.org' --no-follow  # history only, for scripts
 truematrix encryption               # status
 truematrix encryption setup         # first device: identity + recovery key
 truematrix encryption recover       # new device: verify with the recovery key
@@ -128,6 +129,9 @@ Everything happens inside podman; the host needs only `podman` and `bash`.
 ./dev dist             # smallest, for publishing (~15 min) -> .../dist/truematrix
 ./dev check            # rustfmt, clippy, cargo-deny (licenses, advisories)
 ./dev test
+./dev e2e              # end-to-end: a fresh throwaway server, two accounts,
+                       # encryption, the interface (tmux), ~3 minutes
+./dev e2e message      # up to one test (names in tests/e2e.sh)
 ./dev run server-info matrix.org
 ./dev shell            # shell inside the dev container
 ```
