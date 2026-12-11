@@ -2,6 +2,9 @@
 
 mod actions;
 mod app;
+mod images;
+
+pub use images::Mode as ImageMode;
 mod composer;
 mod modal;
 mod ui;
@@ -36,7 +39,7 @@ use crate::sync;
 use app::{App, Level, Msg};
 use modal::E2eeMsg;
 
-pub async fn run(session: Session) -> Result<()> {
+pub async fn run(session: Session, images: ImageMode) -> Result<()> {
     let client = session.client.clone();
     // Offline mode: on network errors the sync service waits for the server
     // to come back and restarts by itself, instead of stopping for good.
@@ -55,7 +58,9 @@ pub async fn run(session: Session) -> Result<()> {
     sync.start().await;
 
     let mut term = Term::enter().context("setting up the terminal")?;
-    let mut app = App::new(client, tx);
+    // Asks the terminal about graphics: before reading any key events.
+    let images = images::Images::new(images);
+    let mut app = App::new(client, tx, images);
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
     sync::stop_sync(&sync).await;

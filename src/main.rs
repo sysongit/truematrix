@@ -6,6 +6,7 @@ mod account;
 mod commands;
 mod e2ee;
 mod login;
+mod media;
 mod render;
 mod sanitize;
 mod session;
@@ -31,6 +32,10 @@ struct Cli {
     /// Account data directory [default: $XDG_DATA_HOME/truematrix]
     #[arg(long, env = "TRUEMATRIX_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
+
+    /// Image previews in the full-screen interface.
+    #[arg(long, env = "TRUEMATRIX_IMAGES", value_enum, default_value = "auto")]
+    images: tui::ImageMode,
 
     /// Without a command: open the full-screen interface.
     #[command(subcommand)]
@@ -182,7 +187,7 @@ async fn run(cli: Cli) -> Result<()> {
         let passphrase = prompt_passphrase(false)?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
-        return tui::run(session).await;
+        return tui::run(session, cli.images).await;
     };
 
     match command {

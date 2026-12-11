@@ -22,7 +22,7 @@ In the interface (F1 shows this too):
 | C-x b | switch room (type to filter) |
 | M-p, M-n, M-1 … M-0 | previous, next, n-th room |
 | PageUp, PageDown (M-v, C-v) | scroll; C-g jumps back to the newest |
-| M-↑, M-↓ | select a message, then: `r` reply, `e` edit, `d` delete, `+` 👍, `a` other reaction (emoji or `:shortcode:`), `i` details, Esc done |
+| M-↑, M-↓ | select a message, then: `r` reply, `e` edit, `d` delete, `+` 👍, `a` other reaction (emoji or `:shortcode:`), `i` details, `s` save attachment, `o` open attachment, Esc done |
 | C-g | stop replying or editing |
 | C-a C-e C-b C-f M-b M-f | move |
 | C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |
@@ -40,10 +40,18 @@ Messages are markdown. Commands:
 | `/dm @user:server` | direct message (encrypted; reuses an existing one) |
 | `/create name` | new private, encrypted room |
 | `/invite @user:server` | invite someone to this room |
+| `/upload path` | send a file (as a reply when replying) |
 | `/verify` | verify this device with another of yours |
 | `/verify @user:server` | verify someone else (in your direct messages with them) |
 | `/encryption` | the encryption panel (`C-x e`) |
 | `//text` | send text starting with a slash |
+
+Attachments: `s` saves to your downloads folder (never overwriting), `o`
+opens with the default application (asking first for file types that can
+run programs). Images get an inline preview: kitty, sixel and iTerm2
+graphics when the terminal supports them, coloured half blocks otherwise;
+`--images halfblocks` or `--images off` (or `TRUEMATRIX_IMAGES`) change
+that. Inside tmux, graphics need `set -g allow-passthrough on`.
 
 The line above the composer shows who's typing. Under a message: its
 reactions (yours highlighted) and who has read up to it.

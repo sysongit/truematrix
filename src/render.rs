@@ -195,11 +195,13 @@ fn content(content: &TimelineItemContent, sender: &str) -> (Kind, String, bool) 
                     MessageType::Text(t) => (Kind::Text, sanitize::multiline(&t.body)),
                     MessageType::Notice(t) => (Kind::Notice, sanitize::multiline(&t.body)),
                     MessageType::Emote(t) => (Kind::Emote, sanitize::multiline(&t.body)),
-                    MessageType::Image(i) => (Kind::Media, media("image", &i.body)),
-                    MessageType::File(f) => (Kind::Media, media("file", &f.body)),
-                    MessageType::Audio(a) => (Kind::Media, media("audio", &a.body)),
-                    MessageType::Video(v) => (Kind::Media, media("video", &v.body)),
                     MessageType::Location(l) => (Kind::Media, media("location", &l.body)),
+                    other if crate::media::info(other).is_some() => (
+                        Kind::Media,
+                        crate::media::info(other)
+                            .map(|i| i.describe())
+                            .unwrap_or_default(),
+                    ),
                     other => (
                         Kind::Placeholder,
                         format!("[{}]", sanitize::line(other.msgtype())),

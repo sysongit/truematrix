@@ -14,11 +14,13 @@ use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId};
-use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineEventItemId};
+use matrix_sdk_ui::timeline::{AttachmentConfig, EventTimelineItem, Timeline, TimelineEventItemId};
 
 use super::app::{App, Level, Msg};
 use super::modal::{Modal, Purpose};
-use crate::{render, sanitize};
+use std::path::PathBuf;
+
+use crate::{media, render, sanitize};
 
 /// What Enter does with the composer text.
 #[derive(Clone, Default)]
@@ -39,6 +41,8 @@ pub enum Compose {
 pub enum Confirm {
     Delete(TimelineEventItemId),
     Leave(OwnedRoomId),
+    /// Open a downloaded file of a type that might run code.
+    Open(PathBuf),
 }
 
 /// Shortcodes for the reaction prompt; anything else is sent as typed.
@@ -165,6 +169,8 @@ impl App {
                 }
             }
             KeyCode::Char('i') => self.show_details(),
+            KeyCode::Char('s') => self.save_attachment(),
+            KeyCode::Char('o') => self.open_attachment(),
             _ => {
                 self.clear_selection();
                 return false;
@@ -262,7 +268,146 @@ impl App {
                 self.clear_selection();
             }
             Confirm::Leave(id) => self.leave_room(id),
+            Confirm::Open(path) => {
+                if let Err(e) = media::open_with_default_app(&path) {
+                    self.error(format!("{e:#}"));
+                }
+            }
         }
+    }
+
+    // ---- attachments ----
+
+    /// The attachment of the selected message.
+    fn selected_attachment(&mut self) -> Option<(MessageType, String)> {
+        let ev = self.selected_event()?;
+        let msg = ev.content().as_message()?.msgtype().clone();
+        match media::info(&msg) {
+            Some(info) => Some((msg, info.name)),
+            None => {
+                self.error("This message has no attachment");
+                None
+            }
+        }
+    }
+
+    /// `s`: save the attachment to the downloads directory.
+    fn save_attachment(&mut self) {
+        let Some((msg, name)) = self.selected_attachment() else {
+            return;
+        };
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        self.info(format!("Downloading {name}…"));
+        tokio::spawn(async move {
+            let res = async {
+                let data = media::download(&client, &msg).await?;
+                let dir = media::downloads_dir();
+                tokio::task::spawn_blocking(move || media::write_new(&dir, &name, &data)).await?
+            }
+            .await;
+            let _ = tx.send(match res {
+                Ok(path) => Msg::Status(Level::Info, format!("Saved {}", path.display())),
+                Err(e) => Msg::Status(Level::Error, format!("saving: {e:#}")),
+            });
+        });
+    }
+
+    /// `o`: open the attachment with the default application.
+    fn open_attachment(&mut self) {
+        let Some((msg, name)) = self.selected_attachment() else {
+            return;
+        };
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        self.info(format!("Downloading {name}…"));
+        tokio::spawn(async move {
+            let res = async {
+                let data = media::download(&client, &msg).await?;
+                tokio::task::spawn_blocking(move || {
+                    let dir = media::prepare_open_dir()?;
+                    media::write_new(&dir, &name, &data)
+                })
+                .await?
+            }
+            .await;
+            let _ = tx.send(match res {
+                Ok(path) => Msg::OpenFile(path),
+                Err(e) => Msg::Status(Level::Error, format!("opening: {e:#}")),
+            });
+        });
+    }
+
+    /// A downloaded file is ready to open.
+    pub fn on_open_file(&mut self, path: PathBuf) {
+        if media::opens_without_asking(&path) {
+            self.status = None;
+            if let Err(e) = media::open_with_default_app(&path) {
+                self.error(format!("{e:#}"));
+            }
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.status = None;
+            self.modal = Some(Modal::Confirm {
+                text: format!(
+                    "Open {name} with its default application? Files like this \
+                     can run programs: only open it if you trust the sender. [y/n]"
+                ),
+                action: Confirm::Open(path),
+            });
+        }
+    }
+
+    /// `/upload path`: send a file (as a reply, when replying).
+    pub fn upload(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.error("Usage: /upload <path>");
+            return;
+        }
+        let path = media::expand_tilde(arg);
+        let size = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return self.error(format!("{} is not a file", path.display())),
+            Err(e) => return self.error(format!("{}: {e}", path.display())),
+        };
+        let Some(tl) = self.timeline() else { return };
+        let mut config = AttachmentConfig::default();
+        if let Compose::Reply { event_id, .. } = std::mem::replace(&mut self.compose, Compose::New)
+        {
+            config.in_reply_to = Some(event_id);
+        }
+        let mime = media::guess_mime(&path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        self.info(format!("Sending {name}…"));
+        tokio::spawn(async move {
+            // Images: dimensions and a thumbnail, when we can decode them.
+            let mut dims = None;
+            if mime.type_() == mime::IMAGE {
+                let p = path.clone();
+                let details =
+                    tokio::task::spawn_blocking(move || media::image_details(&std::fs::read(p)?))
+                        .await;
+                match details {
+                    Ok(Ok((d, thumb))) => {
+                        dims = Some(d);
+                        config.thumbnail = thumb;
+                    }
+                    Ok(Err(e)) => tracing::info!("not describing the image: {e:#}"),
+                    Err(e) => tracing::info!("not describing the image: {e}"),
+                }
+            }
+            config.info = Some(media::attachment_info(&mime, size, dims));
+            let res = tl.send_attachment(path, mime, config).await;
+            let _ = tx.send(match res {
+                Ok(()) => Msg::Status(Level::Info, format!("Sent {name}")),
+                Err(e) => Msg::Status(Level::Error, format!("sending {name}: {e}")),
+            });
+        });
     }
 
     fn show_details(&mut self) {

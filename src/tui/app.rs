@@ -25,6 +25,7 @@ use matrix_sdk::encryption::verification::VerificationRequest;
 
 use super::actions::Compose;
 use super::composer::{Composer, Vertical};
+use super::images::Images;
 use super::modal::{E2eeMsg, Modal};
 use super::ui;
 use crate::e2ee;
@@ -68,6 +69,12 @@ pub enum Msg {
     SelectRoom(OwnedRoomId),
     /// A line for the open info popup, looked up in the background.
     AppendInfo(String),
+    /// A downloaded attachment, ready to hand to its application.
+    OpenFile(std::path::PathBuf),
+    ImageLoaded {
+        key: String,
+        res: Result<ratatui_image::protocol::Protocol, String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +141,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
     pub compose: Compose,
+    pub images: Images,
     pub(super) last_typing: Option<Instant>,
     focused: bool,
     clear_screen: bool,
@@ -143,7 +151,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: Client, tx: UnboundedSender<Msg>) -> Self {
+    pub fn new(client: Client, tx: UnboundedSender<Msg>, images: Images) -> Self {
         let own_user = client.user_id().expect("logged in").to_owned();
         Self {
             client,
@@ -162,6 +170,7 @@ impl App {
             modal: None,
             e2ee: None,
             compose: Compose::New,
+            images,
             last_typing: None,
             focused: true,
             clear_screen: false,
@@ -300,6 +309,8 @@ impl App {
                 }
             }
             Msg::SelectRoom(id) => self.select(id),
+            Msg::OpenFile(path) => self.on_open_file(path),
+            Msg::ImageLoaded { key, res } => self.images.loaded(key, res),
             Msg::AppendInfo(line) => {
                 if let Some(Modal::Info { lines, .. }) = &mut self.modal {
                     lines.push(line);
@@ -494,6 +505,7 @@ impl App {
     /// Work that depends on what the last draw showed: load older messages
     /// when their top is on screen; mark the room read when its bottom is.
     fn after_draw(&mut self) {
+        self.images.spawn_loads(&self.client, &self.tx);
         let focused = self.focused;
         let tx = self.tx.clone();
         let Some(id) = self.selected.clone() else {
@@ -824,6 +836,10 @@ impl App {
             }
             "dm" | "query" => {
                 self.dm(arg);
+                true
+            }
+            "upload" | "attach" | "file" => {
+                self.upload(arg);
                 true
             }
             "create" => {

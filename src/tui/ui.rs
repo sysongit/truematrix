@@ -4,6 +4,8 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use super::images::{Images, Slot};
+
 use matrix_sdk_ui::eyeball_im::Vector;
 
 use matrix_sdk::RoomState;
@@ -93,7 +95,7 @@ fn draw_rule(f: &mut Frame, app: &App, area: Rect) {
         (format!("{hint} (C-g cancels)"), Style::new().yellow())
     } else if app.selecting() {
         (
-            "message: r reply, e edit, d delete, + 👍, a react, i info, Esc done".to_owned(),
+            "message: r reply, e edit, d delete, + 👍, a react, i info, s save, o open, Esc done".to_owned(),
             Style::new().yellow(),
         )
     } else {
@@ -301,15 +303,22 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let mut idx = view.items.len();
     let mut sel_rows = None;
     let sel = view.selected.clone();
+    let images = &mut app.images;
+    // Image previews: (bottom-up index of the image's top row, its item).
+    let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
     // Adds item `idx` to `rows`; returns its row range if it's the selection.
-    let render_one =
+    let mut render_one =
         |idx: usize, rows: &mut Vec<Line<'static>>, items: &Vector<Arc<TimelineItem>>| {
             let item = &items[idx];
             let prev = idx.checked_sub(1).map(|p| &*items[p]);
             let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
-            let lines = item_lines(item, prev, width, &me, selected);
+            let (lines, image_at) = item_lines(item, prev, width, &me, selected, images);
             let start = rows.len();
+            let n = lines.len();
             rows.extend(lines.into_iter().rev());
+            if let Some(a) = image_at {
+                placed.push((start + n - 1 - a, item.clone()));
+            }
             selected.then_some((start, rows.len()))
         };
     while idx > 0 && (rows.len() < height + view.scroll || (sel.is_some() && sel_rows.is_none())) {
@@ -359,6 +368,34 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines = vec![Line::raw(""); pad];
     lines.extend(visible);
     f.render_widget(Paragraph::new(lines), area);
+
+    // Image previews go into the rows reserved for them, when they're fully
+    // on screen and nothing is drawn on top (graphics would cover popups).
+    if app.modal.is_some() || app.show_help || app.switcher.is_some() {
+        return;
+    }
+    let x = area.x + (sender_width(width) + 9) as u16;
+    let lowest = if view.scroll > 0 { start + 1 } else { start };
+    for (top, item) in placed {
+        let Some(msg) = item
+            .as_event()
+            .and_then(|e| e.content().as_message())
+            .map(|m| m.msgtype())
+        else {
+            continue;
+        };
+        let Some(proto) = app.images.ready(msg) else {
+            continue;
+        };
+        let size = proto.size();
+        let bottom = (top + 1).saturating_sub(size.height as usize);
+        if top >= end || bottom < lowest || x + size.width > area.right() {
+            continue;
+        }
+        let y = area.y + (pad + (end - 1 - top)) as u16;
+        let rect = Rect::new(x, y, size.width, size.height);
+        f.render_widget(ratatui_image::Image::new(proto), rect);
+    }
 }
 
 /// Width of the sender column.
@@ -381,8 +418,9 @@ fn item_lines(
     width: usize,
     me: &UserId,
     selected: bool,
-) -> Vec<Line<'static>> {
-    match item.kind() {
+    images: &mut Images,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let lines = match item.kind() {
         TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(ts)) => {
             let label = jiff::Timestamp::from_millisecond(ts.get().into())
                 .map(|t| {
@@ -413,9 +451,20 @@ fn item_lines(
                             < GROUP_WINDOW_MS
                         && !is_info(p.content())
                 });
-            event_lines(&e, grouped, width, selected)
+            // Room for an image preview, once it's loaded and if it fits.
+            let image_rows = ev
+                .content()
+                .as_message()
+                .and_then(|m| match images.get_or_want(m.msgtype())? {
+                    Slot::Ready(p) => Some(p.size()),
+                    _ => None,
+                })
+                .filter(|a| (a.width as usize) + sender_width(width) + 9 <= width)
+                .map_or(0, |a| a.height);
+            return event_lines(&e, grouped, width, selected, image_rows);
         }
-    }
+    };
+    (lines, None)
 }
 
 fn divider(label: &str, width: usize, style: Style) -> Line<'static> {
@@ -433,7 +482,8 @@ fn event_lines(
     grouped: bool,
     width: usize,
     selected: bool,
-) -> Vec<Line<'static>> {
+    image_rows: u16,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let sw = sender_width(width);
     let time = e
         .time
@@ -577,6 +627,13 @@ fn event_lines(
     if !suffix_fits && !suffix.is_empty() {
         lines.push(row(suffix));
     }
+    let image_at = (image_rows > 0).then(|| {
+        let at = lines.len();
+        for _ in 0..image_rows {
+            lines.push(row(vec![]));
+        }
+        at
+    });
     if !e.reactions.is_empty() {
         let mut spans = Vec::new();
         for (key, count, mine) in &e.reactions {
@@ -604,7 +661,7 @@ fn event_lines(
         let text = truncate(&format!("seen by {}", names.join(", ")), body_w);
         lines.push(row(vec![Span::styled(text, Style::new().dark_gray())]));
     }
-    lines
+    (lines, image_at)
 }
 
 /// A stable colour per user, from the terminal's own palette.
@@ -680,7 +737,7 @@ const HELP: &[(&str, &str)] = &[
         "M-↑ / M-↓",
         "select a message: then r reply, e edit, d delete,",
     ),
-    ("", "+ 👍, a react, i details, Esc done"),
+    ("", "+ 👍, a react, i details, s save, o open"),
     ("M-1 … M-0", "rooms 1 to 10"),
     ("PageUp / PageDown, M-v / C-v", "scroll"),
     ("C-g, Esc", "stop replying/editing; back to newest"),
@@ -698,6 +755,7 @@ const HELP: &[(&str, &str)] = &[
     ("/verify [@user]", "verify this device, or someone else"),
     ("/dm @user, /invite @user", "direct message; invite here"),
     ("/create <name>", "new private encrypted room"),
+    ("/upload <path>", "send a file"),
     ("//text", "send text starting with /"),
     ("", "messages are markdown"),
 ];
