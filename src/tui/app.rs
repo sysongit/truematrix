@@ -14,6 +14,7 @@ use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedUserI
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListItem;
+use matrix_sdk_ui::spaces::SpaceFilter;
 use matrix_sdk_ui::sync_service;
 use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineFocus, TimelineItem};
 use ratatui::Terminal;
@@ -70,6 +71,8 @@ pub enum Msg {
     },
     /// Switch to this room (e.g. one we just created).
     SelectRoom(OwnedRoomId),
+    /// The spaces we're in, each with the rooms in it.
+    Spaces(Vec<SpaceFilter>),
     /// A line for the open info popup, looked up in the background.
     AppendInfo(String),
     /// A downloaded attachment, ready to hand to its application.
@@ -135,6 +138,10 @@ pub struct App {
     pub views: HashMap<ViewKey, RoomView>,
     /// The thread open in the selected room, if any.
     pub thread: Option<OwnedEventId>,
+    pub spaces: Vec<SpaceFilter>,
+    /// The space the room list is limited to, and the rooms in it.
+    pub space: Option<(OwnedRoomId, Vec<OwnedRoomId>)>,
+    room_filter: UnboundedSender<Option<Vec<OwnedRoomId>>>,
     pub composer: Composer,
     pub connection: Connection,
     list_running: bool,
@@ -156,7 +163,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: Client, tx: UnboundedSender<Msg>, images: Images) -> Self {
+    pub fn new(
+        client: Client,
+        tx: UnboundedSender<Msg>,
+        images: Images,
+        room_filter: UnboundedSender<Option<Vec<OwnedRoomId>>>,
+    ) -> Self {
         let own_user = client.user_id().expect("logged in").to_owned();
         Self {
             client,
@@ -166,6 +178,9 @@ impl App {
             selected: None,
             views: HashMap::new(),
             thread: None,
+            spaces: Vec::new(),
+            space: None,
+            room_filter,
             composer: Composer::default(),
             connection: Connection::Connecting,
             list_running: false,
@@ -317,6 +332,7 @@ impl App {
             Msg::SelectRoom(id) => self.select(id),
             Msg::OpenFile(path) => self.on_open_file(path),
             Msg::ImageLoaded { key, res } => self.images.loaded(key, res),
+            Msg::Spaces(spaces) => self.on_spaces(spaces),
             Msg::AppendInfo(line) => {
                 if let Some(Modal::Info { lines, .. }) = &mut self.modal {
                     lines.push(line);
@@ -363,6 +379,38 @@ impl App {
         }
         self.open_view((id.clone(), None));
         self.selected = Some(id);
+    }
+
+    fn on_spaces(&mut self, spaces: Vec<SpaceFilter>) {
+        self.spaces = spaces;
+        // Keep the active space's room list in step with it.
+        if let Some((id, rooms)) = &self.space {
+            match self.spaces.iter().find(|s| &s.space_room.room_id == id) {
+                Some(s) if &s.descendants != rooms => {
+                    self.set_space(Some(id.clone()));
+                }
+                Some(_) => {}
+                None => self.set_space(None),
+            }
+        }
+    }
+
+    /// Limit the room list to a space's rooms, or show all (None).
+    pub fn set_space(&mut self, id: Option<OwnedRoomId>) {
+        self.space = id.and_then(|id| {
+            let s = self.spaces.iter().find(|s| s.space_room.room_id == id)?;
+            Some((id, s.descendants.clone()))
+        });
+        let _ = self
+            .room_filter
+            .send(self.space.as_ref().map(|(_, rooms)| rooms.clone()));
+    }
+
+    /// The name of the space the room list is limited to.
+    pub fn space_name(&self) -> Option<String> {
+        let (id, _) = self.space.as_ref()?;
+        let s = self.spaces.iter().find(|s| &s.space_room.room_id == id)?;
+        Some(sanitize::line(&s.space_room.display_name))
     }
 
     /// The timeline on screen.
@@ -668,6 +716,7 @@ impl App {
                     })
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') => self.open_encryption(),
+                KeyCode::Char('s') | KeyCode::Char('S') => self.open_spaces(),
                 KeyCode::Char('g') if ctrl => {}
                 _ => self.error("C-x: undefined key (C-x b: switch room, C-x C-c: quit)"),
             }

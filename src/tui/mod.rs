@@ -27,11 +27,14 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use matrix_sdk::Client;
+use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::{self, RoomListService, filters};
+use matrix_sdk_ui::spaces::{SpaceFilter, SpaceService};
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::e2ee;
 use crate::session::Session;
@@ -51,7 +54,9 @@ pub async fn run(session: Session, images: ImageMode) -> Result<()> {
             .context("creating sync service")?,
     );
     let (tx, rx) = mpsc::unbounded_channel();
-    spawn_room_list(sync.room_list_service(), tx.clone());
+    let (filter_tx, filter_rx) = mpsc::unbounded_channel();
+    spawn_room_list(sync.room_list_service(), tx.clone(), filter_rx);
+    spawn_spaces(client.clone(), tx.clone());
     spawn_sync_watch(sync.clone(), tx.clone());
     spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
     spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
@@ -60,7 +65,7 @@ pub async fn run(session: Session, images: ImageMode) -> Result<()> {
     let mut term = Term::enter().context("setting up the terminal")?;
     // Asks the terminal about graphics: before reading any key events.
     let images = images::Images::new(images);
-    let mut app = App::new(client, tx, images);
+    let mut app = App::new(client, tx, images, filter_tx);
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
     sync::stop_sync(&sync).await;
@@ -68,7 +73,56 @@ pub async fn run(session: Session, images: ImageMode) -> Result<()> {
 }
 
 /// Feed the room list (non-left rooms, newest activity first) to the app.
-fn spawn_room_list(rls: Arc<RoomListService>, tx: UnboundedSender<Msg>) {
+/// The room list's filter: rooms we're in, not spaces themselves (except
+/// invites to them, to accept), and when a space is picked, only its rooms.
+fn room_filter(only: Option<Vec<OwnedRoomId>>) -> Box<dyn filters::Filter + Send + Sync> {
+    let mut all: Vec<Box<dyn filters::Filter + Send + Sync>> = vec![
+        Box::new(filters::new_filter_non_left()),
+        Box::new(filters::new_filter_deduplicate_versions()),
+        Box::new(filters::new_filter_any(vec![
+            Box::new(filters::new_filter_not(Box::new(
+                filters::new_filter_space(),
+            ))),
+            Box::new(filters::new_filter_invite()),
+        ])),
+    ];
+    if let Some(ids) = only {
+        all.push(Box::new(filters::new_filter_identifiers(ids)));
+    }
+    Box::new(filters::new_filter_all(all))
+}
+
+/// Keep the app's list of joined spaces (with the rooms in each) current.
+fn spawn_spaces(client: matrix_sdk::Client, tx: UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let service = SpaceService::new(client).await;
+        let (_, mut stream) = service.subscribe_to_space_filters().await;
+        let mut spaces: Vector<SpaceFilter> = service.space_filters().await.into();
+        if tx
+            .send(Msg::Spaces(spaces.iter().cloned().collect()))
+            .is_err()
+        {
+            return;
+        }
+        while let Some(diffs) = stream.next().await {
+            for d in diffs {
+                d.apply(&mut spaces);
+            }
+            if tx
+                .send(Msg::Spaces(spaces.iter().cloned().collect()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn spawn_room_list(
+    rls: Arc<RoomListService>,
+    tx: UnboundedSender<Msg>,
+    mut filter_rx: UnboundedReceiver<Option<Vec<OwnedRoomId>>>,
+) {
     tokio::spawn(async move {
         let all = match rls.all_rooms().await {
             Ok(all) => all,
@@ -78,18 +132,20 @@ fn spawn_room_list(rls: Arc<RoomListService>, tx: UnboundedSender<Msg>) {
             }
         };
         let (stream, controller) = all.entries_with_dynamic_adapters(10_000);
-        controller.set_filter(Box::new(filters::new_filter_all(vec![
-            Box::new(filters::new_filter_non_left()),
-            Box::new(filters::new_filter_deduplicate_versions()),
-            // Spaces get their own view later (step 5); hide them for now.
-            Box::new(filters::new_filter_not(Box::new(
-                filters::new_filter_space(),
-            ))),
-        ])));
+        controller.set_filter(room_filter(None));
         let mut stream = std::pin::pin!(stream);
-        while let Some(diffs) = stream.next().await {
-            if tx.send(Msg::Rooms(diffs)).is_err() {
-                break;
+        loop {
+            tokio::select! {
+                diffs = stream.next() => {
+                    let Some(diffs) = diffs else { break };
+                    if tx.send(Msg::Rooms(diffs)).is_err() {
+                        break;
+                    }
+                }
+                only = filter_rx.recv() => {
+                    let Some(only) = only else { break };
+                    controller.set_filter(room_filter(only));
+                }
             }
         }
         drop(controller);

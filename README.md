@@ -27,6 +27,7 @@ In the interface (F1 shows this too):
 | C-a C-e C-b C-f M-b M-f | move |
 | C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |
 | ↑ ↓ | lines, then history of sent messages |
+| C-x s | spaces: show only the rooms of one space |
 | C-x e | encryption: set up, recovery key, verify this device |
 | C-x C-c | quit |
 

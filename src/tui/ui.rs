@@ -139,6 +139,22 @@ fn draw_vertical_rule(f: &mut Frame, area: Rect) {
 
 fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
     let width = area.width as usize;
+    // When limited to a space, its name goes on top.
+    let area = match app.space_name() {
+        Some(name) => {
+            let title = truncate(&format!("◆ {name}"), width);
+            f.render_widget(
+                Paragraph::new(Line::styled(title, Style::new().cyan().bold())),
+                Rect { height: 1, ..area },
+            );
+            Rect {
+                y: area.y + 1,
+                height: area.height.saturating_sub(1),
+                ..area
+            }
+        }
+        None => area,
+    };
     let height = area.height as usize;
     let selected = app
         .selected
@@ -768,6 +784,7 @@ const HELP: &[(&str, &str)] = &[
     ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),
     ("C-/ (C-_)", "undo"),
     ("↑ / ↓ (C-p / C-n)", "lines, then sent-message history"),
+    ("C-x s", "spaces: limit the room list to one"),
     ("C-x e", "encryption: set up, recovery key, verify"),
     ("C-l", "redraw"),
     ("C-x C-c", "quit"),

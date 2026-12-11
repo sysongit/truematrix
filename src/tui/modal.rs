@@ -39,6 +39,10 @@ pub enum Modal {
         state: VerifyEvent,
         actions: UnboundedSender<VerifyAction>,
     },
+    /// Pick a space to limit the room list to (0 = all rooms).
+    Spaces {
+        selected: usize,
+    },
     /// A yes/no question.
     Confirm {
         text: String,
@@ -173,6 +177,18 @@ impl App {
         });
     }
 
+    pub fn open_spaces(&mut self) {
+        let selected = match &self.space {
+            Some((id, _)) => self
+                .spaces
+                .iter()
+                .position(|s| &s.space_room.room_id == id)
+                .map_or(0, |i| i + 1),
+            None => 0,
+        };
+        self.modal = Some(Modal::Spaces { selected });
+    }
+
     fn start_verification(&mut self, req: VerificationRequest, incoming: bool) {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let (act_tx, act_rx) = mpsc::unbounded_channel();
@@ -290,6 +306,29 @@ impl App {
                 }
             }
             Modal::Busy(text) => self.modal = Some(Modal::Busy(text)),
+            Modal::Spaces { selected } => {
+                let ctrl = k
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL);
+                let n = self.spaces.len() + 1;
+                let selected = match k.code {
+                    KeyCode::Up | KeyCode::Char('k') => (selected + n - 1) % n,
+                    KeyCode::Char('p') if ctrl => (selected + n - 1) % n,
+                    KeyCode::Down | KeyCode::Char('j') => (selected + 1) % n,
+                    KeyCode::Char('n') if ctrl => (selected + 1) % n,
+                    KeyCode::Enter => {
+                        let id = selected
+                            .checked_sub(1)
+                            .and_then(|i| self.spaces.get(i))
+                            .map(|s| s.space_room.room_id.clone());
+                        self.set_space(id);
+                        return;
+                    }
+                    _ if cancel => return,
+                    _ => selected,
+                };
+                self.modal = Some(Modal::Spaces { selected });
+            }
             Modal::Confirm { text, action } => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.confirmed(action),
                 KeyCode::Char('n') | KeyCode::Char('N') => {}
@@ -537,6 +576,40 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         }
         Modal::Busy(text) => {
             popup(f, area, " Please wait ", vec![Line::raw(text.clone())], 50);
+        }
+        Modal::Spaces { selected } => {
+            let active = app.space.as_ref().map(|(id, _)| id);
+            let item = |i: usize, label: String, on: bool| {
+                let mark = if on { "● " } else { "  " };
+                let line = Line::raw(format!("{mark}{label}"));
+                if i == *selected {
+                    line.style(Style::new().add_modifier(ratatui::style::Modifier::REVERSED))
+                } else {
+                    line
+                }
+            };
+            let mut lines = vec![item(0, "All rooms".into(), active.is_none())];
+            for (i, s) in app.spaces.iter().enumerate() {
+                let indent = "  ".repeat(s.level as usize);
+                let label = format!(
+                    "{indent}{} ({})",
+                    sanitize::line(&s.space_room.display_name),
+                    s.descendants.len()
+                );
+                lines.push(item(i + 1, label, active == Some(&s.space_room.room_id)));
+            }
+            if app.spaces.is_empty() {
+                lines.push(Line::styled(
+                    "  (you're not in any space)",
+                    Style::new().dark_gray(),
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "↑ ↓ choose, Enter show its rooms, Esc close",
+                Style::new().dark_gray(),
+            ));
+            popup(f, area, " Spaces ", lines, 50);
         }
         Modal::Confirm { text, .. } => {
             popup(f, area, " Confirm ", vec![Line::raw(text.clone())], 60);
