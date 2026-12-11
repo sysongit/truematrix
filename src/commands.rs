@@ -167,13 +167,18 @@ pub async fn tail(session: &Session, room: &str, history: u16) -> Result<()> {
     }
 
     let (mut items, mut stream) = timeline.subscribe().await;
+    let me = session
+        .client
+        .user_id()
+        .context("not logged in")?
+        .to_owned();
     let mut printed: HashMap<String, String> = HashMap::new();
     let mut print_new = |items: &matrix_sdk_ui::eyeball_im::Vector<_>| {
         for item in items.iter() {
             let item: &std::sync::Arc<matrix_sdk_ui::timeline::TimelineItem> = item;
             let Some(ev) = item.as_event() else { continue };
             let key = item.unique_id().0.clone();
-            let line = render::plain_line(&render::event(ev));
+            let line = render::plain_line(&render::event(ev, &me));
             match printed.get(&key) {
                 None => println!("  {line}"),
                 Some(old) if *old != line => println!("~ {line}"),
@@ -361,7 +366,13 @@ pub async fn verify(session: &Session, wait: bool) -> Result<()> {
 
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
         let (act_tx, act_rx) = tokio::sync::mpsc::unbounded_channel();
-        let driver = tokio::spawn(e2ee::run_verification(req, incoming, ev_tx, act_rx));
+        let driver = tokio::spawn(e2ee::run_verification(
+            client.clone(),
+            req,
+            incoming,
+            ev_tx,
+            act_rx,
+        ));
         let mut ok = false;
         while let Some(ev) = ev_rx.recv().await {
             match ev {

@@ -263,12 +263,20 @@ fn describe(req: &VerificationRequest) -> String {
 
 /// Drive one verification to its end. `incoming`: they asked, we must accept.
 pub async fn run_verification(
+    client: Client,
     req: VerificationRequest,
     incoming: bool,
     events: UnboundedSender<VerifyEvent>,
     mut actions: UnboundedReceiver<VerifyAction>,
 ) {
+    let nudger = req
+        .room_id()
+        .is_some()
+        .then(|| tokio::spawn(nudge_on_changes(client, req.clone())));
     let res = drive_request(&req, incoming, &events, &mut actions).await;
+    if let Some(n) = nudger {
+        n.abort();
+    }
     let last = match res {
         Ok(ev) => ev,
         Err(e) => {
@@ -277,6 +285,76 @@ pub async fn run_verification(
         }
     };
     let _ = events.send(last);
+}
+
+/// In-room verification (with another person) works around a gap in the
+/// SDK's two-connection sync: its steps arrive on the room-list connection,
+/// which never sends the replies they queue; only the encryption connection
+/// does, and that one may be in a 30-second long-poll. After every step,
+/// wake it up with an empty to-device message to ourselves.
+async fn nudge_on_changes(client: Client, req: VerificationRequest) {
+    let mut req_changes = req.changes();
+    let mut sas_changes = None;
+    let watch_sas = |state: &VerificationRequestState| match state {
+        VerificationRequestState::Transitioned {
+            verification: Verification::SasV1(sas),
+            ..
+        } => Some(sas.changes()),
+        _ => None,
+    };
+    if let Some(c) = watch_sas(&req.state()) {
+        sas_changes = Some(c);
+    }
+    loop {
+        tokio::select! {
+            s = req_changes.next() => match s {
+                Some(state) => {
+                    if let Some(c) = watch_sas(&state) {
+                        sas_changes = Some(c);
+                    }
+                }
+                None => return,
+            },
+            s = async {
+                match sas_changes.as_mut() {
+                    Some(c) => c.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if s.is_none() {
+                    sas_changes = None;
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = wake_encryption_sync(&client).await {
+            tracing::debug!("couldn't wake the encryption sync: {e:#}");
+        }
+    }
+}
+
+async fn wake_encryption_sync(client: &Client) -> Result<()> {
+    use matrix_sdk::ruma::TransactionId;
+    use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request;
+    use matrix_sdk::ruma::events::ToDeviceEventType;
+    use matrix_sdk::ruma::serde::Raw;
+    use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
+    use std::collections::BTreeMap;
+
+    let user = client.user_id().context("not logged in")?.to_owned();
+    let device = client.device_id().context("not logged in")?.to_owned();
+    let content = Raw::from_json(serde_json::value::to_raw_value(&serde_json::json!({}))?);
+    let messages = BTreeMap::from([(
+        user,
+        BTreeMap::from([(DeviceIdOrAllDevices::DeviceId(device), content)]),
+    )]);
+    let req = Request::new_raw(
+        ToDeviceEventType::from("fr.fraisefraise.truematrix.wake"),
+        TransactionId::new(),
+        messages,
+    );
+    client.send(req).await?;
+    Ok(())
 }
 
 async fn drive_request(
@@ -366,6 +444,7 @@ async fn drive_sas(
     if !sas.we_started() {
         sas.accept().await.context("accepting emoji verification")?;
     }
+    let _ = events.send(VerifyEvent::Waiting("Exchanging keys…".into()));
     let mut changes = sas.changes();
     let mut state = sas.state();
     loop {
@@ -432,9 +511,37 @@ async fn drive_sas(
     }
 }
 
-/// Forward verification requests sent to us (to-device, i.e. from our own
-/// devices or other users' clients) to `tx`.
+/// Forward verification requests sent to us to `tx`: to-device ones (from
+/// our own devices) and in-room ones (other people, in a DM).
 pub fn watch_incoming_requests(client: &Client, tx: UnboundedSender<VerificationRequest>) {
+    use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
+    let tx2 = tx.clone();
+    client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, client: Client| {
+        let tx = tx2.clone();
+        async move {
+            let MessageType::VerificationRequest(_) = &ev.content.msgtype else {
+                return;
+            };
+            if Some(ev.sender.as_ref()) == client.user_id() {
+                return;
+            }
+            // Requests expire after 10 minutes; older ones come from history.
+            let age = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now()
+                .get()
+                .saturating_sub(ev.origin_server_ts.get());
+            if u64::from(age) > 10 * 60 * 1000 {
+                return;
+            }
+            if let Some(req) = client
+                .encryption()
+                .get_verification_request(&ev.sender, &ev.event_id)
+                .await
+                && !(req.is_passive() || req.is_cancelled() || req.is_done())
+            {
+                let _ = tx.send(req);
+            }
+        }
+    });
     use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
     client.add_event_handler(
         move |ev: ToDeviceKeyVerificationRequestEvent, client: Client| {

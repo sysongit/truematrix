@@ -12,6 +12,9 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
+use matrix_sdk_ui::timeline::TimelineEventItemId;
+
+use super::actions::Confirm;
 use super::app::{App, Level, Msg};
 use crate::e2ee::{self, AuthRequest, VerifyAction, VerifyEvent};
 use crate::sanitize;
@@ -36,6 +39,11 @@ pub enum Modal {
         state: VerifyEvent,
         actions: UnboundedSender<VerifyAction>,
     },
+    /// A yes/no question.
+    Confirm {
+        text: String,
+        action: Confirm,
+    },
 }
 
 pub enum Purpose {
@@ -44,6 +52,8 @@ pub enum Purpose {
     Password(oneshot::Sender<Option<String>>),
     /// Type "reset" to confirm an identity reset.
     ConfirmReset,
+    /// A reaction (emoji or :shortcode:) for this message.
+    React(TimelineEventItemId),
 }
 
 impl Purpose {
@@ -52,11 +62,12 @@ impl Purpose {
             Purpose::RecoveryKey => " Enter your recovery key ",
             Purpose::Password(_) => " Confirm with your account password ",
             Purpose::ConfirmReset => " Reset encryption identity ",
+            Purpose::React(_) => " React ",
         }
     }
 
     fn masked(&self) -> bool {
-        !matches!(self, Purpose::ConfirmReset)
+        matches!(self, Purpose::RecoveryKey | Purpose::Password(_))
     }
 }
 
@@ -166,7 +177,13 @@ impl App {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let (act_tx, act_rx) = mpsc::unbounded_channel();
         let tx = self.tx.clone();
-        tokio::spawn(e2ee::run_verification(req, incoming, ev_tx, act_rx));
+        tokio::spawn(e2ee::run_verification(
+            self.client.clone(),
+            req,
+            incoming,
+            ev_tx,
+            act_rx,
+        ));
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 if tx.send(Msg::E2ee(E2eeMsg::Verify(ev))).is_err() {
@@ -273,6 +290,12 @@ impl App {
                 }
             }
             Modal::Busy(text) => self.modal = Some(Modal::Busy(text)),
+            Modal::Confirm { text, action } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirmed(action),
+                KeyCode::Char('n') | KeyCode::Char('N') => {}
+                _ if cancel => {}
+                _ => self.modal = Some(Modal::Confirm { text, action }),
+            },
             Modal::Verify { state, actions } => {
                 let send = |a| {
                     let _ = actions.send(a);
@@ -347,6 +370,7 @@ impl App {
                 let _ = answer.send(Some(text));
                 self.modal = Some(Modal::Busy("Confirming…".into()));
             }
+            Purpose::React(item) => self.react(item, &text),
             Purpose::ConfirmReset => {
                 if text.trim() == "reset" {
                     self.spawn_op("Resetting encryption…", |c, ask| async move {
@@ -471,6 +495,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             let hint = match purpose {
                 Purpose::RecoveryKey => "Type or paste it (spaces don't matter), then Enter.",
                 Purpose::Password(_) => "Your account password, then Enter. Esc cancels.",
+                Purpose::React(_) => "An emoji, or a shortcode like :+1: :heart: :tada: :eyes:",
                 Purpose::ConfirmReset => {
                     "Creates a new identity: contacts see it changed, your other devices \
                      must be verified again, and messages you can't read now are lost. \
@@ -513,6 +538,9 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         Modal::Busy(text) => {
             popup(f, area, " Please wait ", vec![Line::raw(text.clone())], 50);
         }
+        Modal::Confirm { text, .. } => {
+            popup(f, area, " Confirm ", vec![Line::raw(text.clone())], 60);
+        }
         Modal::Verify { state, .. } => {
             let mut lines = Vec::new();
             match state {
@@ -529,7 +557,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
                 }
                 VerifyEvent::Emojis(list) => {
                     lines.push(Line::raw(
-                        "Check that the other device shows the same emojis, in the same order:",
+                        "Check that the other side shows the same emojis, in the same order:",
                     ));
                     lines.push(Line::raw(""));
                     let cell = 10;

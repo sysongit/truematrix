@@ -34,6 +34,23 @@ impl Composer {
         self.text.iter().collect()
     }
 
+    /// Replace the text (e.g. to edit a sent message), cursor at the end.
+    pub fn set_text(&mut self, s: &str) {
+        self.snapshot();
+        self.text = s.chars().collect();
+        self.cursor = self.text.len();
+        self.reset_chains();
+    }
+
+    /// Clear without adding to the history.
+    pub fn take_silently(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.undo.clear();
+        self.history_pos = None;
+        self.reset_chains();
+    }
+
     /// Take the text for sending; remembers it in the history.
     pub fn take(&mut self) -> String {
         let s = self.text();

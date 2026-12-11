@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use matrix_sdk::encryption::verification::VerificationRequest;
 
+use super::actions::Compose;
 use super::composer::{Composer, Vertical};
 use super::modal::{E2eeMsg, Modal};
 use super::ui;
@@ -59,6 +60,14 @@ pub enum Msg {
     E2ee(E2eeMsg),
     /// Our own outgoing verification request is ready to be driven.
     StartVerification(VerificationRequest),
+    Typing {
+        room: OwnedRoomId,
+        names: Vec<String>,
+    },
+    /// Switch to this room (e.g. one we just created).
+    SelectRoom(OwnedRoomId),
+    /// A line for the open info popup, looked up in the background.
+    AppendInfo(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +98,10 @@ pub struct RoomView {
     pub at_start: bool,
     retry_pagination_at: Option<Instant>,
     last_receipt: Option<OwnedEventId>,
+    /// The selected message (its timeline unique ID), in selection mode.
+    pub selected: Option<String>,
+    /// Who's typing right now (display names).
+    pub typing: Vec<String>,
     task: JoinHandle<()>,
 }
 
@@ -120,6 +133,8 @@ pub struct App {
     pub show_help: bool,
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
+    pub compose: Compose,
+    pub(super) last_typing: Option<Instant>,
     focused: bool,
     clear_screen: bool,
     quit: bool,
@@ -146,6 +161,8 @@ impl App {
             show_help: false,
             modal: None,
             e2ee: None,
+            compose: Compose::New,
+            last_typing: None,
             focused: true,
             clear_screen: false,
             quit: false,
@@ -201,11 +218,11 @@ impl App {
         }
     }
 
-    fn info(&mut self, text: impl Into<String>) {
+    pub(super) fn info(&mut self, text: impl Into<String>) {
         self.status = Some((Level::Info, text.into(), Instant::now()));
     }
 
-    fn error(&mut self, text: impl Into<String>) {
+    pub(super) fn error(&mut self, text: impl Into<String>) {
         self.status = Some((Level::Error, text.into(), Instant::now()));
     }
 
@@ -277,6 +294,17 @@ impl App {
             Msg::Status(level, text) => self.status = Some((level, text, Instant::now())),
             Msg::E2ee(m) => self.on_e2ee(m),
             Msg::StartVerification(req) => self.on_start_verification(req),
+            Msg::Typing { room, names } => {
+                if let Some(v) = self.views.get_mut(&room) {
+                    v.typing = names;
+                }
+            }
+            Msg::SelectRoom(id) => self.select(id),
+            Msg::AppendInfo(line) => {
+                if let Some(Modal::Info { lines, .. }) = &mut self.modal {
+                    lines.push(line);
+                }
+            }
         }
     }
 
@@ -311,8 +339,42 @@ impl App {
     }
 
     pub fn select(&mut self, id: OwnedRoomId) {
+        if self.selected.as_ref() != Some(&id) {
+            self.left_room_view();
+            self.compose = Compose::New;
+        }
         self.open_view(id.clone());
         self.selected = Some(id);
+    }
+
+    /// Leaving a room's view: everything in it counts as seen now, so the
+    /// "new" marker moves (it stays put while we look, as a landmark).
+    fn left_room_view(&mut self) {
+        self.typing_notice_off();
+        let Some(v) = self.selected.as_ref().and_then(|id| self.views.get_mut(id)) else {
+            return;
+        };
+        v.selected = None;
+        if v.scroll == 0
+            && let Some(tl) = v.timeline.clone()
+        {
+            tokio::spawn(async move {
+                let _ = tl.mark_as_read(ReceiptType::FullyRead).await;
+            });
+        }
+    }
+
+    fn typing_notice_off(&mut self) {
+        if self.last_typing.take().is_some()
+            && let Some(room) = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.client.get_room(id))
+        {
+            tokio::spawn(async move {
+                let _ = room.typing_notice(false).await;
+            });
+        }
     }
 
     fn open_view(&mut self, id: OwnedRoomId) {
@@ -352,10 +414,31 @@ impl App {
                 timeline,
                 items,
             });
-            while let Some(diffs) = stream.next().await {
-                let msg = Msg::TimelineDiffs {
-                    room: rid.clone(),
-                    diffs,
+            let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
+            loop {
+                let msg = tokio::select! {
+                    diffs = stream.next() => match diffs {
+                        Some(diffs) => Msg::TimelineDiffs { room: rid.clone(), diffs },
+                        None => break,
+                    },
+                    users = typing.recv() => match users {
+                        Ok(users) => {
+                            let mut names = Vec::new();
+                            for u in users {
+                                let name = match room.get_member(&u).await {
+                                    Ok(Some(m)) => m
+                                        .display_name()
+                                        .map(sanitize::line)
+                                        .unwrap_or_else(|| u.to_string()),
+                                    _ => u.to_string(),
+                                };
+                                names.push(name);
+                            }
+                            Msg::Typing { room: rid.clone(), names }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
                 };
                 if tx.send(msg).is_err() {
                     break;
@@ -374,6 +457,8 @@ impl App {
                 at_start: false,
                 retry_pagination_at: None,
                 last_receipt: None,
+                selected: None,
+                typing: Vec::new(),
                 task,
             },
         );
@@ -506,6 +591,9 @@ impl App {
             self.on_switcher_key(k);
             return;
         }
+        if self.selecting() && self.on_selection_key(k) {
+            return;
+        }
 
         match k.code {
             // ---- global ----
@@ -518,8 +606,8 @@ impl App {
             KeyCode::Char('?') if alt => self.show_help = true,
             KeyCode::Char('p') if alt => self.select_offset(-1),
             KeyCode::Char('n') if alt => self.select_offset(1),
-            KeyCode::Up if alt => self.select_offset(-1),
-            KeyCode::Down if alt => self.select_offset(1),
+            KeyCode::Up if alt => self.move_selection(true),
+            KeyCode::Down if alt => self.move_selection(false),
             KeyCode::Char(c @ '0'..='9') if alt => {
                 let n = c.to_digit(10).expect("digit") as usize;
                 self.select_index(if n == 0 { 9 } else { n - 1 });
@@ -570,6 +658,7 @@ impl App {
             KeyCode::Char(c) if !ctrl && !alt => self.composer.insert_char(c),
             _ => {}
         }
+        self.typing_notice();
     }
 
     fn composer_up(&mut self) {
@@ -584,8 +673,12 @@ impl App {
         }
     }
 
-    /// C-g: drop the status message and jump back to the newest messages.
+    /// C-g: stop replying/editing, drop the status message, and jump back
+    /// to the newest messages.
     fn cancel(&mut self) {
+        if self.cancel_compose() {
+            return;
+        }
         self.status = None;
         if let Some(v) = self.selected_view_mut() {
             v.scroll = 0;
@@ -678,13 +771,14 @@ impl App {
         }
         // "//text" sends "/text".
         let body = text.strip_prefix('/').unwrap_or(&text).to_owned();
-        if self.send(RoomMessageEventContent::text_markdown(&body)) {
+        if self.send_text(&body) {
             self.composer.take();
+            self.typing_notice();
         }
     }
 
     /// Send to the selected room; false (and the text stays) if we can't.
-    fn send(&mut self, content: RoomMessageEventContent) -> bool {
+    pub(super) fn send(&mut self, content: RoomMessageEventContent) -> bool {
         let Some(v) = self.selected_view_mut() else {
             self.error("No room selected");
             return false;
@@ -721,7 +815,19 @@ impl App {
                 true
             }
             "leave" | "part" => {
-                self.leave();
+                self.ask_leave();
+                true
+            }
+            "invite" => {
+                self.invite(arg);
+                true
+            }
+            "dm" | "query" => {
+                self.dm(arg);
+                true
+            }
+            "create" => {
+                self.create_room(arg);
                 true
             }
             "quit" => {
@@ -732,8 +838,12 @@ impl App {
                 self.open_encryption();
                 true
             }
-            "verify" => {
+            "verify" if arg.is_empty() => {
                 self.request_verification();
+                true
+            }
+            "verify" => {
+                self.verify_user(arg);
                 true
             }
             "help" => {
@@ -784,30 +894,6 @@ impl App {
             let msg = match client.join_room_by_id_or_alias(&id, &[]).await {
                 Ok(_) => Msg::Status(Level::Info, format!("Joined {id}")),
                 Err(e) => Msg::Status(Level::Error, format!("joining {id}: {e}")),
-            };
-            let _ = tx.send(msg);
-        });
-    }
-
-    fn leave(&mut self) {
-        let Some(room) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.client.get_room(id))
-        else {
-            self.error("No room selected");
-            return;
-        };
-        let name = room
-            .cached_display_name()
-            .map(|n| sanitize::line(&n.to_string()))
-            .unwrap_or_else(|| room.room_id().to_string());
-        let tx = self.tx.clone();
-        self.info(format!("Leaving {name}…"));
-        tokio::spawn(async move {
-            let msg = match room.leave().await {
-                Ok(()) => Msg::Status(Level::Info, format!("Left {name}")),
-                Err(e) => Msg::Status(Level::Error, format!("leaving {name}: {e}")),
             };
             let _ = tx.send(msg);
         });

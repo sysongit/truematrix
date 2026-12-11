@@ -2,10 +2,15 @@
 //! it's only about layout and style.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use matrix_sdk_ui::eyeball_im::Vector;
 
 use matrix_sdk::RoomState;
 use matrix_sdk::ruma::UserId;
-use matrix_sdk_ui::timeline::{TimelineItem, TimelineItemKind, VirtualTimelineItem};
+use matrix_sdk_ui::timeline::{
+    TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -57,10 +62,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_header(f, app, header);
     app.timeline_height = timeline.height as usize;
     draw_timeline(f, app, timeline);
-    f.render_widget(
-        Paragraph::new("─".repeat(rule.width as usize)).style(Style::new().dark_gray()),
-        rule,
-    );
+    draw_rule(f, app, rule);
     let first = cursor.0.saturating_sub(visible - 1);
     let lines: Vec<Line> = rows[first..first + visible]
         .iter()
@@ -82,6 +84,50 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.show_help {
         draw_help(f, area);
     }
+}
+
+/// The line above the composer: reply/edit mode, or who's typing.
+fn draw_rule(f: &mut Frame, app: &App, area: Rect) {
+    let w = area.width as usize;
+    let (text, style) = if let Some(hint) = app.compose_hint() {
+        (format!("{hint} (C-g cancels)"), Style::new().yellow())
+    } else if app.selecting() {
+        (
+            "message: r reply, e edit, d delete, + 👍, a react, i info, Esc done".to_owned(),
+            Style::new().yellow(),
+        )
+    } else {
+        let typing = app
+            .selected
+            .as_ref()
+            .and_then(|id| app.views.get(id))
+            .map(|v| v.typing.clone())
+            .unwrap_or_default();
+        match typing.len() {
+            0 => (String::new(), Style::new()),
+            1 => (
+                format!("{} is typing…", typing[0]),
+                Style::new().dark_gray(),
+            ),
+            2 => (
+                format!("{} and {} are typing…", typing[0], typing[1]),
+                Style::new().dark_gray(),
+            ),
+            n => (format!("{n} people are typing…"), Style::new().dark_gray()),
+        }
+    };
+    let line = if text.is_empty() {
+        Line::styled("─".repeat(w), Style::new().dark_gray())
+    } else {
+        let text = truncate(&text, w.saturating_sub(4));
+        let rest = w.saturating_sub(text.width() + 4);
+        Line::from(vec![
+            Span::styled("── ", Style::new().dark_gray()),
+            Span::styled(text, style),
+            Span::styled(format!(" {}", "─".repeat(rest)), Style::new().dark_gray()),
+        ])
+    };
+    f.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_vertical_rule(f: &mut Frame, area: Rect) {
@@ -219,6 +265,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width as usize;
     let height = area.height as usize;
+    let me = app.own_user.clone();
     let Some(view) = app.selected.clone().and_then(|id| app.views.get_mut(&id)) else {
         let msg = if app.rooms.is_empty() {
             "No rooms yet. Join one with /join #room:server"
@@ -248,15 +295,41 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Render from the newest item up until the screen (plus the scrolled
-    // part) is full. `rows` is bottom-up.
-    let need = height + view.scroll;
+    // part) is full, and the selected message (if any) is reached. `rows` is
+    // bottom-up.
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut idx = view.items.len();
-    while idx > 0 && rows.len() < need {
+    let mut sel_rows = None;
+    let sel = view.selected.clone();
+    // Adds item `idx` to `rows`; returns its row range if it's the selection.
+    let render_one =
+        |idx: usize, rows: &mut Vec<Line<'static>>, items: &Vector<Arc<TimelineItem>>| {
+            let item = &items[idx];
+            let prev = idx.checked_sub(1).map(|p| &*items[p]);
+            let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
+            let lines = item_lines(item, prev, width, &me, selected);
+            let start = rows.len();
+            rows.extend(lines.into_iter().rev());
+            selected.then_some((start, rows.len()))
+        };
+    while idx > 0 && (rows.len() < height + view.scroll || (sel.is_some() && sel_rows.is_none())) {
         idx -= 1;
-        let prev = idx.checked_sub(1).map(|p| &*view.items[p]);
-        let lines = item_lines(&view.items[idx], prev, width);
-        rows.extend(lines.into_iter().rev());
+        if let Some(r) = render_one(idx, &mut rows, &view.items) {
+            sel_rows = Some(r);
+        }
+    }
+    // Keep the selected message on screen.
+    if let Some((a, b)) = sel_rows {
+        if b > view.scroll + height {
+            view.scroll = b.saturating_sub(height);
+        }
+        if a < view.scroll {
+            view.scroll = a;
+        }
+        while idx > 0 && rows.len() < height + view.scroll {
+            idx -= 1;
+            render_one(idx, &mut rows, &view.items);
+        }
     }
     let top_reached = idx == 0;
     // Don't scroll past the oldest loaded row.
@@ -293,10 +366,21 @@ fn sender_width(width: usize) -> usize {
     (width / 6).clamp(8, 20)
 }
 
+fn is_info(c: &TimelineItemContent) -> bool {
+    matches!(
+        c,
+        TimelineItemContent::MembershipChange(_)
+            | TimelineItemContent::ProfileChange(_)
+            | TimelineItemContent::OtherState(_)
+    )
+}
+
 fn item_lines(
     item: &TimelineItem,
     prev: Option<&TimelineItem>,
     width: usize,
+    me: &UserId,
+    selected: bool,
 ) -> Vec<Line<'static>> {
     match item.kind() {
         TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(ts)) => {
@@ -320,15 +404,16 @@ fn item_lines(
             )]
         }
         TimelineItemKind::Event(ev) => {
-            let e = render::event(ev);
-            let grouped = prev.and_then(|p| p.as_event()).is_some_and(|p| {
-                p.sender() == ev.sender()
-                    && ev.timestamp().get() >= p.timestamp().get()
-                    && u64::from(ev.timestamp().get()) - u64::from(p.timestamp().get())
-                        < GROUP_WINDOW_MS
-                    && !matches!(render::event(p).kind, Kind::Info)
-            });
-            event_lines(&e, grouped, width)
+            let e = render::event(ev, me);
+            let grouped = e.reply_to.is_none()
+                && prev.and_then(|p| p.as_event()).is_some_and(|p| {
+                    p.sender() == ev.sender()
+                        && ev.timestamp().get() >= p.timestamp().get()
+                        && u64::from(ev.timestamp().get()) - u64::from(p.timestamp().get())
+                            < GROUP_WINDOW_MS
+                        && !is_info(p.content())
+                });
+            event_lines(&e, grouped, width, selected)
         }
     }
 }
@@ -343,7 +428,12 @@ fn divider(label: &str, width: usize, style: Style) -> Line<'static> {
     )
 }
 
-fn event_lines(e: &render::Event, grouped: bool, width: usize) -> Vec<Line<'static>> {
+fn event_lines(
+    e: &render::Event,
+    grouped: bool,
+    width: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
     let sw = sender_width(width);
     let time = e
         .time
@@ -438,36 +528,81 @@ fn event_lines(e: &render::Event, grouped: bool, width: usize) -> Vec<Line<'stat
     let wrapped = wrap(&body, body_w);
     let label = truncate(&label, sw);
     let label = format!("{}{}", " ".repeat(sw.saturating_sub(label.width())), label);
-    let n = wrapped.len();
+    // The selected message gets a bright gutter.
+    let (gutter, gutter_style) = if selected {
+        (" ┃ ", Style::new().yellow().bold())
+    } else {
+        (" │ ", Style::new().dark_gray())
+    };
+    let blank = || Span::raw(" ".repeat(6 + sw));
+    let row = |spans: Vec<Span<'static>>| {
+        let mut v = vec![blank(), Span::styled(gutter, gutter_style)];
+        v.extend(spans);
+        Line::from(v)
+    };
+
+    let mut lines = Vec::with_capacity(wrapped.len() + 3);
+    let mut first = true;
+    let head = |first: &mut bool| -> Vec<Span<'static>> {
+        if std::mem::take(first) {
+            vec![
+                Span::styled(format!("{time} "), Style::new().dark_gray()),
+                Span::styled(label.clone(), label_style),
+                Span::styled(gutter, gutter_style),
+            ]
+        } else {
+            vec![blank(), Span::styled(gutter, gutter_style)]
+        }
+    };
+    if let Some((who, text)) = &e.reply_to {
+        let quote = truncate(&format!("↳ {who}: {text}"), body_w);
+        let mut spans = head(&mut first);
+        spans.push(Span::styled(quote, Style::new().dark_gray().italic()));
+        lines.push(Line::from(spans));
+    }
     // Markers go after the text, or on a row of their own if they don't fit.
+    let n = wrapped.len();
     let suffix_w: usize = suffix.iter().map(|s| s.width()).sum();
     let suffix_fits = wrapped
         .last()
         .is_some_and(|r| r.width() + suffix_w <= body_w);
-    let mut lines = Vec::with_capacity(n + 1);
-    for (i, row) in wrapped.into_iter().enumerate() {
-        let mut spans = if i == 0 {
-            vec![
-                Span::styled(format!("{time} "), Style::new().dark_gray()),
-                Span::styled(label.clone(), label_style),
-            ]
-        } else {
-            vec![Span::raw(" ".repeat(6 + sw))]
-        };
-        spans.push(Span::styled(" │ ", Style::new().dark_gray()));
-        spans.push(Span::styled(row, body_style));
+    for (i, text) in wrapped.into_iter().enumerate() {
+        let mut spans = head(&mut first);
+        spans.push(Span::styled(text, body_style));
         if i == n - 1 && suffix_fits {
             spans.extend(suffix.iter().cloned());
         }
         lines.push(Line::from(spans));
     }
     if !suffix_fits && !suffix.is_empty() {
-        let mut spans = vec![
-            Span::raw(" ".repeat(6 + sw)),
-            Span::styled(" │", Style::new().dark_gray()),
-        ];
-        spans.extend(suffix);
-        lines.push(Line::from(spans));
+        lines.push(row(suffix));
+    }
+    if !e.reactions.is_empty() {
+        let mut spans = Vec::new();
+        for (key, count, mine) in &e.reactions {
+            let style = if *mine {
+                Style::new().cyan().bold()
+            } else {
+                Style::new()
+            };
+            spans.push(Span::styled(format!("{key} {count}"), style));
+            spans.push(Span::raw("  "));
+        }
+        lines.push(row(spans));
+    }
+    if !e.seen_by.is_empty() {
+        const MAX: usize = 4;
+        let mut names: Vec<String> = e
+            .seen_by
+            .iter()
+            .take(MAX)
+            .map(|u| u.localpart().to_owned())
+            .collect();
+        if e.seen_by.len() > MAX {
+            names.push(format!("+{}", e.seen_by.len() - MAX));
+        }
+        let text = truncate(&format!("seen by {}", names.join(", ")), body_w);
+        lines.push(row(vec![Span::styled(text, Style::new().dark_gray())]));
     }
     lines
 }
@@ -540,10 +675,15 @@ const HELP: &[(&str, &str)] = &[
     ("Enter", "send"),
     ("M-Enter, C-j", "new line (also S-Enter where supported)"),
     ("C-x b", "switch room (type to filter)"),
-    ("M-p / M-n, M-↑ / M-↓", "previous / next room"),
+    ("M-p / M-n", "previous / next room"),
+    (
+        "M-↑ / M-↓",
+        "select a message: then r reply, e edit, d delete,",
+    ),
+    ("", "+ 👍, a react, i details, Esc done"),
     ("M-1 … M-0", "rooms 1 to 10"),
     ("PageUp / PageDown, M-v / C-v", "scroll"),
-    ("C-g, Esc", "back to newest messages"),
+    ("C-g, Esc", "stop replying/editing; back to newest"),
     ("C-a C-e C-b C-f M-b M-f", "move"),
     ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),
     ("C-/ (C-_)", "undo"),
@@ -555,7 +695,9 @@ const HELP: &[(&str, &str)] = &[
     ("/me <text>", "action"),
     ("/join [#room:server]", "join a room, or accept the invite"),
     ("/leave", "leave the room, or decline the invite"),
-    ("/verify", "verify this device with another of yours"),
+    ("/verify [@user]", "verify this device, or someone else"),
+    ("/dm @user, /invite @user", "direct message; invite here"),
+    ("/create <name>", "new private encrypted room"),
     ("//text", "send text starting with /"),
     ("", "messages are markdown"),
 ];

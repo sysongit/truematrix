@@ -6,13 +6,13 @@
 
 use jiff::Zoned;
 use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
-use matrix_sdk::ruma::OwnedUserId;
 use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk_crypto::types::events::UtdCause;
 use matrix_sdk_ui::timeline::{
     AnyOtherStateEventContentChange, EventSendState, EventTimelineItem, MembershipChange,
-    MsgLikeKind, TimelineDetails, TimelineItemContent,
+    MsgLikeKind, Profile, TimelineDetails, TimelineItemContent,
 };
 
 use crate::sanitize;
@@ -52,9 +52,16 @@ pub struct Event {
     pub state: SendState,
     /// Set when we can't vouch for the device that sent this message.
     pub warning: Option<Warning>,
+    /// The message this one answers: (sender, one-line body).
+    pub reply_to: Option<(String, String)>,
+    /// (key, count, whether we reacted), in the order they were first used.
+    pub reactions: Vec<(String, usize, bool)>,
+    /// Who has read up to here (other than us and the sender).
+    pub seen_by: Vec<OwnedUserId>,
 }
 
-pub fn event(ev: &EventTimelineItem) -> Event {
+/// `me`: the logged-in user (for "you reacted", and not listing ourselves).
+pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
     let time = jiff::Timestamp::from_millisecond(ev.timestamp().get().into())
         .ok()
         .map(|t| t.to_zoned(jiff::tz::TimeZone::system()));
@@ -64,10 +71,30 @@ pub fn event(ev: &EventTimelineItem) -> Event {
         Some(EventSendState::NotSentYet { .. }) => SendState::Sending,
         Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
     };
-    let (kind, body, edited) = content(ev, &sender);
+    let (kind, body, edited) = content(ev.content(), &sender);
     let warning = ev
         .encryption_info()
         .and_then(|i| trust_warning(&i.verification_state));
+    let reply_to = ev.content().in_reply_to().map(|r| match r.event {
+        TimelineDetails::Ready(e) => {
+            let who = profile_name(&e.sender_profile, &e.sender);
+            let (_, body, _) = content(&e.content, &who);
+            (who, body.lines().next().unwrap_or("").to_owned())
+        }
+        TimelineDetails::Error(_) => (String::new(), "(message not found)".into()),
+        _ => (String::new(), "…".into()),
+    });
+    let reactions = ev
+        .reactions()
+        .iter()
+        .map(|(key, senders)| (sanitize::line(key), senders.len(), senders.contains_key(me)))
+        .collect();
+    let seen_by = ev
+        .read_receipts()
+        .keys()
+        .filter(|u| *u != ev.sender() && *u != me)
+        .cloned()
+        .collect();
     Event {
         time,
         sender_id: ev.sender().to_owned(),
@@ -77,6 +104,9 @@ pub fn event(ev: &EventTimelineItem) -> Event {
         edited,
         state,
         warning,
+        reply_to,
+        reactions,
+        seen_by,
     }
 }
 
@@ -141,20 +171,24 @@ fn utd_reason(cause: Option<UtdCause>) -> &'static str {
 /// Display names are chosen by users, so two people can pick the same one:
 /// the SDK flags that, and we show the user ID next to it.
 fn sender_name(ev: &EventTimelineItem) -> String {
-    match ev.sender_profile() {
+    profile_name(ev.sender_profile(), ev.sender())
+}
+
+fn profile_name(profile: &TimelineDetails<Profile>, user: &UserId) -> String {
+    match profile {
         TimelineDetails::Ready(p) => match &p.display_name {
             Some(name) if p.display_name_ambiguous => {
-                format!("{} ({})", sanitize::line(name), ev.sender())
+                format!("{} ({})", sanitize::line(name), user)
             }
             Some(name) if !name.trim().is_empty() => sanitize::line(name),
-            _ => ev.sender().to_string(),
+            _ => user.to_string(),
         },
-        _ => ev.sender().to_string(),
+        _ => user.to_string(),
     }
 }
 
-fn content(ev: &EventTimelineItem, sender: &str) -> (Kind, String, bool) {
-    match ev.content() {
+fn content(content: &TimelineItemContent, sender: &str) -> (Kind, String, bool) {
+    match content {
         TimelineItemContent::MsgLike(ml) => match &ml.kind {
             MsgLikeKind::Message(m) => {
                 let (kind, body) = match m.msgtype() {
@@ -269,14 +303,26 @@ pub fn plain_line(ev: &Event) -> String {
         .as_ref()
         .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "????-??-?? ??:??".to_owned());
+    let reply = match &ev.reply_to {
+        Some((who, body)) => format!("(re {who}: {body}) "),
+        None => String::new(),
+    };
     let mut out = match ev.kind {
         Kind::Info => format!("{time} -- {}", ev.body),
         Kind::Emote => format!("{time} * {} {}", ev.sender, ev.body),
         Kind::Placeholder => format!("{time} <{}> [{}]", ev.sender, ev.body),
-        _ => format!("{time} <{}> {}", ev.sender, ev.body),
+        _ => format!("{time} <{}> {reply}{}", ev.sender, ev.body),
     };
     if ev.edited {
         out.push_str(" (edited)");
+    }
+    if !ev.reactions.is_empty() {
+        let r: Vec<String> = ev
+            .reactions
+            .iter()
+            .map(|(k, n, _)| format!("{k} {n}"))
+            .collect();
+        out.push_str(&format!(" [{}]", r.join(", ")));
     }
     if let Some(w) = ev.warning {
         let mark = if w.serious { "!" } else { "?" };

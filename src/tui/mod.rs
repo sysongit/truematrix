@@ -1,5 +1,6 @@
 //! The full-screen interface.
 
+mod actions;
 mod app;
 mod composer;
 mod modal;
