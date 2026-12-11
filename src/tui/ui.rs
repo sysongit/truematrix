@@ -387,7 +387,12 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let sel = view.selected.clone();
     let images = &mut app.images;
     let in_thread = app.thread.is_some();
-    let read_own = own_messages_read(&view.items, &me);
+    let ctx = DrawCtx {
+        width,
+        me: &me,
+        in_thread,
+        read_own: own_messages_read(&view.items, &me),
+    };
     // Image previews: (bottom-up index of the image's top row, its item).
     let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
     // Adds item `idx` to `rows`; returns its row range if it's the selection.
@@ -396,9 +401,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
             let item = &items[idx];
             let prev = idx.checked_sub(1).map(|p| &*items[p]);
             let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
-            let (lines, image_at) = item_lines(
-                item, prev, width, &me, selected, in_thread, &read_own, images,
-            );
+            let (lines, image_at) = item_lines(item, prev, &ctx, selected, images);
             let start = rows.len();
             let n = lines.len();
             rows.extend(lines.into_iter().rev());
@@ -515,16 +518,23 @@ fn is_info(c: &TimelineItemContent) -> bool {
     )
 }
 
+/// What every timeline item needs to know to draw itself.
+struct DrawCtx<'a> {
+    width: usize,
+    me: &'a UserId,
+    in_thread: bool,
+    /// Our messages someone has read (see `own_messages_read`).
+    read_own: HashSet<String>,
+}
+
 fn item_lines(
     item: &TimelineItem,
     prev: Option<&TimelineItem>,
-    width: usize,
-    me: &UserId,
+    ctx: &DrawCtx,
     selected: bool,
-    in_thread: bool,
-    read_own: &HashSet<String>,
     images: &mut Images,
 ) -> (Vec<Line<'static>>, Option<usize>) {
+    let (width, me, in_thread) = (ctx.width, ctx.me, ctx.in_thread);
     let lines = match item.kind() {
         TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(ts)) => {
             let label = jiff::Timestamp::from_millisecond(ts.get().into())
@@ -549,7 +559,7 @@ fn item_lines(
         TimelineItemKind::Event(ev) => {
             let mut e = render::event(ev, me);
             if ev.sender() == me {
-                e.read = Some(read_own.contains(&item.unique_id().0));
+                e.read = Some(ctx.read_own.contains(&item.unique_id().0));
             }
             if in_thread {
                 // We're looking at the thread itself.
