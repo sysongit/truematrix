@@ -286,7 +286,12 @@ fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
         _ => 0,
     };
     let mut lines = Vec::new();
+    let mut hit = app.hit.borrow_mut();
+    hit.list = Some(area);
+    hit.list_rows.clear();
     for (i, room) in app.rooms.iter().enumerate().skip(offset).take(height) {
+        hit.list_rows
+            .push((area.y + (i - offset) as u16, room.room_id().to_owned()));
         let invited = room.state() == RoomState::Invited;
         let unread = room.num_unread_messages();
         let highlight = room.num_unread_mentions() > 0 || room.num_unread_notifications() > 0;
@@ -451,6 +456,8 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     // part) is full, and the selected message (if any) is reached. `rows` is
     // bottom-up.
     let mut rows: Vec<Line<'static>> = Vec::new();
+    // Which message each row belongs to (for mouse clicks).
+    let mut row_ids: Vec<Option<String>> = Vec::new();
     let mut idx = view.items.len();
     let mut sel_rows = None;
     let sel = view.selected.clone();
@@ -465,23 +472,27 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     // Image previews: (bottom-up index of the image's top row, its item).
     let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
     // Adds item `idx` to `rows`; returns its row range if it's the selection.
-    let mut render_one =
-        |idx: usize, rows: &mut Vec<Line<'static>>, items: &Vector<Arc<TimelineItem>>| {
-            let item = &items[idx];
-            let prev = idx.checked_sub(1).map(|p| &*items[p]);
-            let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
-            let (lines, image_at) = item_lines(item, prev, &ctx, selected, images);
-            let start = rows.len();
-            let n = lines.len();
-            rows.extend(lines.into_iter().rev());
-            if let Some(a) = image_at {
-                placed.push((start + n - 1 - a, item.clone()));
-            }
-            selected.then_some((start, rows.len()))
-        };
+    let mut render_one = |idx: usize,
+                          rows: &mut Vec<Line<'static>>,
+                          row_ids: &mut Vec<Option<String>>,
+                          items: &Vector<Arc<TimelineItem>>| {
+        let item = &items[idx];
+        let prev = idx.checked_sub(1).map(|p| &*items[p]);
+        let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
+        let (lines, image_at) = item_lines(item, prev, &ctx, selected, images);
+        let start = rows.len();
+        let n = lines.len();
+        rows.extend(lines.into_iter().rev());
+        let id = item.as_event().map(|_| item.unique_id().0.clone());
+        row_ids.extend(std::iter::repeat_n(id, n));
+        if let Some(a) = image_at {
+            placed.push((start + n - 1 - a, item.clone()));
+        }
+        selected.then_some((start, rows.len()))
+    };
     while idx > 0 && (rows.len() < height + view.scroll || (sel.is_some() && sel_rows.is_none())) {
         idx -= 1;
-        if let Some(r) = render_one(idx, &mut rows, &view.items) {
+        if let Some(r) = render_one(idx, &mut rows, &mut row_ids, &view.items) {
             sel_rows = Some(r);
         }
     }
@@ -495,7 +506,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         }
         while idx > 0 && rows.len() < height + view.scroll {
             idx -= 1;
-            render_one(idx, &mut rows, &view.items);
+            render_one(idx, &mut rows, &mut row_ids, &view.items);
         }
     }
     let top_reached = idx == 0;
@@ -510,6 +521,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
             "loading older messages…",
             Style::new().dark_gray(),
         ));
+        row_ids.push(None);
     }
     let start = view.scroll.min(rows.len());
     let end = (start + height).min(rows.len());
@@ -523,6 +535,18 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     }
     // Bottom-align.
     let pad = height.saturating_sub(visible.len());
+    {
+        let mut hit = app.hit.borrow_mut();
+        hit.timeline = Some(area);
+        hit.timeline_rows.clear();
+        let shown = visible.len() - usize::from(view.scroll > 0 && !visible.is_empty());
+        for k in 0..shown {
+            if let Some(Some(id)) = row_ids.get(end - 1 - k) {
+                hit.timeline_rows
+                    .push((area.y + (pad + k) as u16, id.clone()));
+            }
+        }
+    }
     let mut lines = vec![Line::raw(""); pad];
     lines.extend(visible);
     f.render_widget(Paragraph::new(lines), area);

@@ -38,6 +38,11 @@ struct Cli {
     #[arg(long, env = "TRUEMATRIX_IMAGES", value_enum, default_value = "auto")]
     images: tui::ImageMode,
 
+    /// Don't use the mouse in the interface (leaves text selection to the
+    /// terminal without holding Shift).
+    #[arg(long, env = "TRUEMATRIX_NO_MOUSE")]
+    no_mouse: bool,
+
     /// Without a command: open the full-screen interface.
     #[command(subcommand)]
     command: Option<Command>,
@@ -212,12 +217,26 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Welcome to truematrix. Let's log in.");
             let server = prompt_line("Homeserver (for example matrix.org): ")?;
             let session = login::login(account, &server, login::Method::Auto, None).await?;
-            return tui::run(session, cli.images).await;
+            return tui::run(
+                session,
+                tui::Options {
+                    images: cli.images,
+                    mouse: !cli.no_mouse,
+                },
+            )
+            .await;
         }
         let passphrase = prompt_passphrase(false)?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
-        return tui::run(session, cli.images).await;
+        return tui::run(
+            session,
+            tui::Options {
+                images: cli.images,
+                mouse: !cli.no_mouse,
+            },
+        )
+        .await;
     };
 
     match command {
@@ -236,7 +255,14 @@ async fn run(cli: Cli) -> Result<()> {
             if no_open || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
                 return Ok(());
             }
-            tui::run(session, cli.images).await
+            tui::run(
+                session,
+                tui::Options {
+                    images: cli.images,
+                    mouse: !cli.no_mouse,
+                },
+            )
+            .await
         }
         command => {
             let account = Account::open(&data_dir)?;

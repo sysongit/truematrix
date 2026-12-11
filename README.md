@@ -62,6 +62,11 @@ that started it shows the number of replies and the latest one. `t` on a
 message opens its thread (or starts one), and what you send there goes into
 the thread; `C-g` goes back to the room.
 
+Mouse: the wheel scrolls, clicking a room opens it, clicking a message
+selects it (then use the message keys). While the mouse is in use, most
+terminals select text with Shift held down; `--no-mouse` (or
+`TRUEMATRIX_NO_MOUSE=1`) turns it off.
+
 The line above the composer shows who's typing. Under a message: its
 reactions (yours highlighted). Your messages end with ✓ once sent and ✓✓
 once someone has read them; `i` on a message lists who has read up to it.

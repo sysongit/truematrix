@@ -6,6 +6,11 @@ mod cmds;
 mod images;
 
 pub use images::Mode as ImageMode;
+
+pub struct Options {
+    pub images: ImageMode,
+    pub mouse: bool,
+}
 mod composer;
 mod modal;
 mod ui;
@@ -18,8 +23,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -43,7 +49,7 @@ use crate::sync;
 use app::{App, Level, Msg};
 use modal::E2eeMsg;
 
-pub async fn run(session: Session, images: ImageMode) -> Result<()> {
+pub async fn run(session: Session, opts: Options) -> Result<()> {
     let client = session.client.clone();
     // Offline mode: on network errors the sync service waits for the server
     // to come back and restarts by itself, instead of stopping for good.
@@ -68,9 +74,9 @@ pub async fn run(session: Session, images: ImageMode) -> Result<()> {
     spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
     sync.start().await;
 
-    let mut term = Term::enter().context("setting up the terminal")?;
+    let mut term = Term::enter(opts.mouse).context("setting up the terminal")?;
     // Asks the terminal about graphics: before reading any key events.
-    let images = images::Images::new(images);
+    let images = images::Images::new(opts.images);
     let mut app = App::new(client, tx, images, filter_tx);
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
@@ -241,6 +247,7 @@ fn spawn_e2ee_watch(rls: Arc<RoomListService>, client: Client, tx: UnboundedSend
 }
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+static MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Raw mode, alternate screen, bracketed paste, focus events; and, where the
 /// terminal supports it (kitty, foot, wezterm...), unambiguous key codes so
@@ -251,7 +258,7 @@ struct Term {
 }
 
 impl Term {
-    fn enter() -> Result<Self> {
+    fn enter(mouse: bool) -> Result<Self> {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal();
@@ -265,6 +272,10 @@ impl Term {
             EnableBracketedPaste,
             EnableFocusChange
         )?;
+        if mouse {
+            execute!(out, EnableMouseCapture)?;
+            MOUSE.store(true, Ordering::SeqCst);
+        }
         if matches!(supports_keyboard_enhancement(), Ok(true)) {
             execute!(
                 out,
@@ -287,6 +298,9 @@ fn restore_terminal() {
     let mut out = stdout();
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    if MOUSE.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, DisableMouseCapture);
     }
     let _ = execute!(
         out,

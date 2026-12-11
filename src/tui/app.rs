@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use futures_util::StreamExt;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
@@ -36,6 +39,17 @@ use crate::sanitize;
 const PAGE_EVENTS: u16 = 40;
 /// How long a status message stays up.
 const STATUS_TTL: Duration = Duration::from_secs(6);
+
+/// Screen positions from the last draw.
+#[derive(Default)]
+pub struct HitMap {
+    pub list: Option<ratatui::layout::Rect>,
+    /// (screen row, room) for each visible room-list entry.
+    pub list_rows: Vec<(u16, OwnedRoomId)>,
+    pub timeline: Option<ratatui::layout::Rect>,
+    /// (screen row, timeline item ID) for each visible message row.
+    pub timeline_rows: Vec<(u16, String)>,
+}
 
 /// A timeline on screen: a room, or a thread in it (by its root event).
 pub type ViewKey = (OwnedRoomId, Option<OwnedEventId>);
@@ -155,6 +169,8 @@ pub struct App {
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
     pub compose: Compose,
+    /// Where things were last drawn, for the mouse.
+    pub hit: std::cell::RefCell<HitMap>,
     pub help_scroll: usize,
     pub images: Images,
     pub(super) last_typing: Option<Instant>,
@@ -194,6 +210,7 @@ impl App {
             modal: None,
             e2ee: None,
             compose: Compose::New,
+            hit: Default::default(),
             help_scroll: 0,
             images,
             last_typing: None,
@@ -700,8 +717,80 @@ impl App {
                     self.composer.insert_str(&s);
                 }
             }
+            Event::Mouse(m) => self.on_mouse(m),
             Event::FocusGained => self.focused = true,
             Event::FocusLost => self.focused = false,
+            _ => {}
+        }
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        const WHEEL_ROWS: usize = 3;
+        let inside = |r: Option<ratatui::layout::Rect>| {
+            r.is_some_and(|r| {
+                m.column >= r.x && m.column < r.right() && m.row >= r.y && m.row < r.bottom()
+            })
+        };
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                if self.show_help {
+                    self.help_scroll = if up {
+                        self.help_scroll.saturating_sub(WHEEL_ROWS)
+                    } else {
+                        self.help_scroll + WHEEL_ROWS
+                    };
+                } else if self.modal.is_none()
+                    && self.switcher.is_none()
+                    && let Some(v) = self.view_mut()
+                {
+                    v.scroll = if up {
+                        v.scroll + WHEEL_ROWS
+                    } else {
+                        v.scroll.saturating_sub(WHEEL_ROWS)
+                    };
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.show_help {
+                    self.show_help = false;
+                    self.help_scroll = 0;
+                    return;
+                }
+                if self.modal.is_some() || self.switcher.is_some() {
+                    return;
+                }
+                let (list, timeline) = {
+                    let hit = self.hit.borrow();
+                    (
+                        inside(hit.list).then(|| {
+                            hit.list_rows
+                                .iter()
+                                .find(|(y, _)| *y == m.row)
+                                .map(|(_, id)| id.clone())
+                        }),
+                        inside(hit.timeline).then(|| {
+                            hit.timeline_rows
+                                .iter()
+                                .find(|(y, _)| *y == m.row)
+                                .map(|(_, id)| id.clone())
+                        }),
+                    )
+                };
+                if let Some(Some(room)) = list {
+                    self.select(room);
+                } else if let Some(clicked) = timeline {
+                    // Click a message to select it; again (or elsewhere) to stop.
+                    if let Some(v) = self.view_mut() {
+                        v.selected = match clicked {
+                            Some(id) if v.selected.as_ref() != Some(&id) => Some(id),
+                            _ => None,
+                        };
+                    }
+                } else if let Some(v) = self.view_mut() {
+                    v.selected = None;
+                }
+            }
             _ => {}
         }
     }
