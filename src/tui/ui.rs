@@ -1,8 +1,8 @@
 //! Drawing. Everything shown here is already sanitized (see `render`), so
 //! it's only about layout and style.
 
-use std::hash::{Hash, Hasher};
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::images::{Images, Slot};
@@ -27,6 +27,46 @@ use crate::render::{self, Kind, SendState};
 use crate::sanitize;
 
 const MAX_COMPOSER_ROWS: usize = 8;
+/// Colours. Backgrounds are dark greys from the 256-colour palette (made
+/// for dark terminal themes); text colours use the terminal's own palette
+/// so they follow its theme.
+pub mod theme {
+    use ratatui::style::{Color, Modifier, Style};
+
+    pub const BAR_BG: Color = Color::Indexed(236);
+    pub const LIST_BG: Color = Color::Indexed(234);
+    pub const SELECTED_BG: Color = Color::Indexed(24);
+    pub const DIM: Color = Color::Indexed(244);
+    pub const FAINT: Color = Color::Indexed(240);
+
+    pub fn bar() -> Style {
+        Style::new().bg(BAR_BG).fg(Color::Indexed(252))
+    }
+    pub fn dim() -> Style {
+        Style::new().fg(DIM)
+    }
+    pub fn faint() -> Style {
+        Style::new().fg(FAINT)
+    }
+    pub fn key() -> Style {
+        Style::new()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD)
+    }
+    /// An unread count: red for mentions, else accent.
+    pub fn badge(highlight: bool) -> Style {
+        let bg = if highlight {
+            Color::Red
+        } else {
+            Color::Indexed(31)
+        };
+        Style::new()
+            .bg(bg)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 /// Messages from the same sender this close together share one name label.
 const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 
@@ -135,7 +175,10 @@ fn draw_rule(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_vertical_rule(f: &mut Frame, area: Rect) {
     let lines: Vec<Line> = (0..area.height).map(|_| Line::raw("│")).collect();
-    f.render_widget(Paragraph::new(lines).style(Style::new().dark_gray()), area);
+    f.render_widget(
+        Paragraph::new(lines).style(Style::new().fg(theme::FAINT).bg(theme::LIST_BG)),
+        area,
+    );
 }
 
 fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
@@ -143,9 +186,13 @@ fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
     // When limited to a space, its name goes on top.
     let area = match app.space_name() {
         Some(name) => {
-            let title = truncate(&format!("◆ {name}"), width);
+            let title = truncate(&format!(" ◆ {name}"), width);
             f.render_widget(
-                Paragraph::new(Line::styled(title, Style::new().cyan().bold())),
+                Paragraph::new(Line::styled(
+                    title,
+                    Style::new().fg(Color::LightCyan).bold(),
+                ))
+                .style(Style::new().bg(theme::LIST_BG)),
                 Rect { height: 1, ..area },
             );
             Rect {
@@ -183,39 +230,51 @@ fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
         } else {
             " ".to_owned()
         };
+        let count = if count.is_empty() {
+            count
+        } else {
+            format!(" {count} ")
+        };
         let name_w = width.saturating_sub(2 + count.width() + 1);
         let name = truncate(&room_name(room), name_w);
         let pad = width.saturating_sub(2 + name.width() + count.width());
 
-        let mut name_style = Style::new();
-        if invited {
-            name_style = name_style.italic().magenta();
-        } else if unread > 0 || room.is_marked_unread() {
-            name_style = name_style.bold();
-        }
-        let count_style = if invited {
-            Style::new().magenta()
-        } else if highlight {
-            Style::new().red().bold()
+        let unread_any = unread > 0 || room.is_marked_unread();
+        let name_style = if invited {
+            Style::new().fg(Color::LightMagenta).italic()
+        } else if unread_any {
+            Style::new().fg(Color::White).bold()
         } else {
-            Style::new().dark_gray()
+            Style::new().fg(Color::Indexed(250))
+        };
+        let count_style = if invited {
+            Style::new().fg(Color::LightMagenta)
+        } else {
+            theme::badge(highlight)
         };
         let mut line = Line::from(vec![
-            Span::styled(digit, Style::new().dark_gray()),
+            Span::styled(digit, theme::faint()),
             Span::raw(" "),
             Span::styled(name, name_style),
             Span::raw(" ".repeat(pad)),
             Span::styled(count, count_style),
         ]);
         if Some(i) == selected {
-            line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+            line = line.style(
+                Style::new()
+                    .bg(theme::SELECTED_BG)
+                    .add_modifier(Modifier::BOLD),
+            );
         }
         lines.push(line);
     }
     if app.rooms.is_empty() {
-        lines.push(Line::styled("(no rooms yet)", Style::new().dark_gray()));
+        lines.push(Line::styled("(no rooms yet)", theme::dim()));
     }
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(
+        Paragraph::new(lines).style(Style::new().bg(theme::LIST_BG)),
+        area,
+    );
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -227,15 +286,18 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .map(|n| sanitize::line(&n.to_string()))
         .unwrap_or_else(|| room.room_id().to_string());
     let encrypted = room.encryption_state().is_encrypted();
-    let mut spans = vec![Span::styled(name, Style::new().bold())];
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(name, Style::new().fg(Color::White).bold()),
+    ];
     if app.thread.is_some() {
         spans.push(Span::styled(
             " › thread (C-g: back to the room)",
-            Style::new().cyan(),
+            Style::new().fg(Color::LightCyan),
         ));
     }
     if encrypted {
-        spans.push(Span::styled("  encrypted", Style::new().green()));
+        spans.push(Span::styled("  🔒", Style::new().fg(Color::LightGreen)));
     }
     if let Some(topic) = room.topic() {
         let used: usize = spans.iter().map(|s| s.width()).sum();
@@ -244,47 +306,43 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         if room_for > 3 && !topic.trim().is_empty() {
             spans.push(Span::styled(
                 format!("  {}", truncate(&topic, room_for)),
-                Style::new().dark_gray(),
+                theme::dim(),
             ));
         }
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(Paragraph::new(Line::from(spans)).style(theme::bar()), area);
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let (conn, conn_style) = match &app.connection {
-        Connection::Connecting => ("connecting…".to_owned(), Style::new().yellow()),
-        Connection::Online => ("online".to_owned(), Style::new().green()),
-        Connection::Offline => ("offline, retrying".to_owned(), Style::new().red()),
-        Connection::Error(e) => (format!("sync error: {e}"), Style::new().red()),
+    let (conn, dot) = match &app.connection {
+        Connection::Connecting => ("connecting…".to_owned(), Color::Yellow),
+        Connection::Online => ("online".to_owned(), Color::LightGreen),
+        Connection::Offline => ("offline, retrying".to_owned(), Color::LightRed),
+        Connection::Error(e) => (format!("sync error: {e}"), Color::LightRed),
     };
     let mut spans = vec![
-        Span::raw(" "),
-        Span::raw(app.own_user.to_string()),
-        Span::raw("  "),
-        Span::styled(conn, conn_style),
-        Span::raw("  "),
+        Span::styled(" ● ", Style::new().fg(dot)),
+        Span::styled(app.own_user.to_string(), Style::new().bold()),
+        Span::styled(format!(" {conn}"), theme::dim()),
+        Span::raw("   "),
     ];
     if app.prefix {
-        spans.push(Span::styled("C-x-", Style::new().bold()));
+        spans.push(Span::styled("C-x-", theme::key()));
     } else if let Some((level, text, _)) = &app.status {
         let style = match level {
-            Level::Info => Style::new().bold(),
-            Level::Error => Style::new().red().bold(),
+            Level::Info => Style::new().fg(Color::White).bold(),
+            Level::Error => Style::new().fg(Color::LightRed).bold(),
         };
         spans.push(Span::styled(text.clone(), style));
     } else if let Some(w) = app.e2ee.as_ref().and_then(|s| s.warning()) {
-        spans.push(Span::styled(w, Style::new().yellow().bold()));
+        spans.push(Span::styled(w, Style::new().fg(Color::Yellow).bold()));
     } else {
-        spans.push(Span::styled(
-            "C-x b: rooms  F1: help  C-x C-c: quit",
-            Style::new().dark_gray(),
-        ));
+        for (k, what) in [("C-x b", "rooms"), ("F1", "help"), ("C-x C-c", "quit")] {
+            spans.push(Span::styled(k, theme::key()));
+            spans.push(Span::styled(format!(" {what}   "), theme::dim()));
+        }
     }
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::new().reversed()),
-        area,
-    );
+    f.render_widget(Paragraph::new(Line::from(spans)).style(theme::bar()), area);
 }
 
 fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
@@ -548,10 +606,10 @@ fn event_lines(
 
     let (label, label_style, mut body, body_style) = match e.kind {
         Kind::Info => (
-            "--".to_owned(),
-            Style::new().dark_gray(),
+            "·".to_owned(),
+            theme::faint(),
             e.body.clone(),
-            Style::new().dark_gray(),
+            theme::dim().italic(),
         ),
         Kind::Emote => (
             "*".to_owned(),
@@ -606,13 +664,16 @@ fn event_lines(
     };
     let mut suffix = Vec::new();
     if let Some(w) = e.warning {
-        let style = if w.serious {
-            Style::new().red()
+        if w.serious {
+            suffix.push(Span::styled(
+                format!(" [! {}]", w.text),
+                Style::new().fg(Color::LightRed),
+            ));
         } else {
-            Style::new().dark_gray()
-        };
-        let mark = if w.serious { "!" } else { "?" };
-        suffix.push(Span::styled(format!(" [{mark} {}]", w.text), style));
+            // Common (history restored from backup) and not alarming: a
+            // faint mark; `i` explains it.
+            suffix.push(Span::styled(" ?", theme::faint()));
+        }
     }
     if e.edited {
         suffix.push(Span::styled(" (edited)", Style::new().dark_gray()));
@@ -654,7 +715,7 @@ fn event_lines(
     let head = |first: &mut bool| -> Vec<Span<'static>> {
         if std::mem::take(first) {
             vec![
-                Span::styled(format!("{time} "), Style::new().dark_gray()),
+                Span::styled(format!("{time} "), theme::faint()),
                 Span::styled(label.clone(), label_style),
                 Span::styled(gutter, gutter_style),
             ]
@@ -719,17 +780,19 @@ fn event_lines(
 
 /// A stable colour per user, from the terminal's own palette.
 fn user_color(user: &UserId) -> Color {
+    // Bright enough to read on a dark background; no plain blue/red, which
+    // are dim in many themes.
     const PALETTE: [Color; 10] = [
-        Color::Red,
-        Color::Green,
-        Color::Yellow,
-        Color::Blue,
-        Color::Magenta,
-        Color::Cyan,
         Color::LightRed,
         Color::LightGreen,
+        Color::LightYellow,
         Color::LightBlue,
         Color::LightMagenta,
+        Color::LightCyan,
+        Color::Indexed(214),
+        Color::Indexed(141),
+        Color::Indexed(43),
+        Color::Indexed(211),
     ];
     let mut h = std::hash::DefaultHasher::new();
     user.as_str().hash(&mut h);

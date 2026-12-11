@@ -91,8 +91,8 @@ either device). Either way the new device becomes trusted by others and
 reads your history from the server-side key backup.
 
 Message markers: `[! …]` means the sender's device or identity can't be
-trusted (possible impersonation); `[? authenticity can't be guaranteed]`
-means the key came from the backup, so the sender can't be proven, which is
+trusted (possible impersonation); a faint `?` means the key came from the
+backup (`i` on the message says so), so the sender can't be proven, which is
 normal for history restored on a new device.
 
 A passphrase is asked at every start: it encrypts the login session and all
