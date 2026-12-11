@@ -1,0 +1,790 @@
+//! TUI state, input handling and the event loop.
+
+use std::collections::HashMap;
+use std::io::Stdout;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures_util::StreamExt;
+use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId};
+use matrix_sdk::{Client, RoomState};
+use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+use matrix_sdk_ui::room_list_service::RoomListItem;
+use matrix_sdk_ui::sync_service;
+use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineItem};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
+
+use super::composer::{Composer, Vertical};
+use super::ui;
+use crate::sanitize;
+
+/// How many events to ask for per back-pagination.
+const PAGE_EVENTS: u16 = 40;
+/// How long a status message stays up.
+const STATUS_TTL: Duration = Duration::from_secs(6);
+
+pub enum Msg {
+    Rooms(Vec<VectorDiff<RoomListItem>>),
+    SyncState(sync_service::State),
+    ListRunning(bool),
+    TimelineReady {
+        room: OwnedRoomId,
+        timeline: Arc<Timeline>,
+        items: Vector<Arc<TimelineItem>>,
+    },
+    TimelineDiffs {
+        room: OwnedRoomId,
+        diffs: Vec<VectorDiff<Arc<TimelineItem>>>,
+    },
+    Invite {
+        room: OwnedRoomId,
+        inviter: String,
+    },
+    Paginated {
+        room: OwnedRoomId,
+        result: Result<bool, String>,
+    },
+    Status(Level, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Error,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Online,
+    Offline,
+    Error(String),
+}
+
+/// One room's timeline, kept while the app runs so switching back is instant.
+pub struct RoomView {
+    pub timeline: Option<Arc<Timeline>>,
+    pub items: Vector<Arc<TimelineItem>>,
+    /// Set for rooms we're invited to: who invited us.
+    pub invite: Option<String>,
+    /// Rows scrolled up from the bottom.
+    pub scroll: usize,
+    /// Set while drawing when the top of the loaded history is on screen.
+    pub wants_more: bool,
+    pub paginating: bool,
+    pub at_start: bool,
+    retry_pagination_at: Option<Instant>,
+    last_receipt: Option<OwnedEventId>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for RoomView {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub struct Switcher {
+    pub query: String,
+    pub selected: usize,
+}
+
+pub struct App {
+    pub client: Client,
+    tx: UnboundedSender<Msg>,
+    pub own_user: OwnedUserId,
+    pub rooms: Vector<RoomListItem>,
+    pub selected: Option<OwnedRoomId>,
+    pub views: HashMap<OwnedRoomId, RoomView>,
+    pub composer: Composer,
+    pub connection: Connection,
+    list_running: bool,
+    pub status: Option<(Level, String, Instant)>,
+    /// A C-x was typed; waiting for the second key.
+    pub prefix: bool,
+    pub switcher: Option<Switcher>,
+    pub show_help: bool,
+    focused: bool,
+    clear_screen: bool,
+    quit: bool,
+    /// Height of the timeline area at the last draw (for paging).
+    pub timeline_height: usize,
+}
+
+impl App {
+    pub fn new(client: Client, tx: UnboundedSender<Msg>) -> Self {
+        let own_user = client.user_id().expect("logged in").to_owned();
+        Self {
+            client,
+            tx,
+            own_user,
+            rooms: Vector::new(),
+            selected: None,
+            views: HashMap::new(),
+            composer: Composer::default(),
+            connection: Connection::Connecting,
+            list_running: false,
+            status: None,
+            prefix: false,
+            switcher: None,
+            show_help: false,
+            focused: true,
+            clear_screen: false,
+            quit: false,
+            timeline_height: 10,
+        }
+    }
+
+    pub async fn run(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        mut rx: UnboundedReceiver<Msg>,
+    ) -> Result<()> {
+        let mut events = EventStream::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut dirty = true;
+        loop {
+            if dirty {
+                if std::mem::take(&mut self.clear_screen) {
+                    terminal.clear()?;
+                }
+                terminal.draw(|f| ui::draw(f, self))?;
+                self.after_draw();
+                dirty = false;
+            }
+            tokio::select! {
+                ev = events.next() => match ev {
+                    Some(Ok(ev)) => {
+                        self.on_event(ev);
+                        dirty = true;
+                    }
+                    Some(Err(e)) => return Err(e).context("reading terminal input"),
+                    None => return Ok(()),
+                },
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { return Ok(()) };
+                    self.on_msg(msg);
+                    // Apply everything that queued up before redrawing once.
+                    while let Ok(msg) = rx.try_recv() {
+                        self.on_msg(msg);
+                    }
+                    dirty = true;
+                }
+                _ = tick.tick() => {
+                    if self.status.as_ref().is_some_and(|s| s.2.elapsed() > STATUS_TTL) {
+                        self.status = None;
+                        dirty = true;
+                    }
+                }
+            }
+            if self.quit {
+                return Ok(());
+            }
+        }
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status = Some((Level::Info, text.into(), Instant::now()));
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.status = Some((Level::Error, text.into(), Instant::now()));
+    }
+
+    // ---- background updates ----
+
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Rooms(diffs) => {
+                for diff in diffs {
+                    diff.apply(&mut self.rooms);
+                }
+                self.after_rooms_changed();
+            }
+            Msg::SyncState(s) => {
+                self.connection = match s {
+                    sync_service::State::Running if self.list_running => Connection::Online,
+                    sync_service::State::Running | sync_service::State::Idle => {
+                        Connection::Connecting
+                    }
+                    sync_service::State::Offline => Connection::Offline,
+                    sync_service::State::Error(e) => Connection::Error(e.to_string()),
+                    sync_service::State::Terminated => Connection::Offline,
+                };
+            }
+            Msg::ListRunning(running) => {
+                self.list_running = running;
+                if running && self.connection == Connection::Connecting {
+                    self.connection = Connection::Online;
+                }
+            }
+            Msg::TimelineReady {
+                room,
+                timeline,
+                items,
+            } => {
+                if let Some(v) = self.views.get_mut(&room) {
+                    v.timeline = Some(timeline);
+                    v.items = items;
+                }
+            }
+            Msg::TimelineDiffs { room, diffs } => {
+                if let Some(v) = self.views.get_mut(&room) {
+                    for diff in diffs {
+                        diff.apply(&mut v.items);
+                    }
+                }
+            }
+            Msg::Invite { room, inviter } => {
+                if let Some(v) = self.views.get_mut(&room) {
+                    v.invite = Some(inviter);
+                }
+            }
+            Msg::Paginated { room, result } => {
+                let mut failed = None;
+                if let Some(v) = self.views.get_mut(&room) {
+                    v.paginating = false;
+                    match result {
+                        Ok(at_start) => v.at_start = at_start,
+                        Err(e) => {
+                            v.retry_pagination_at = Some(Instant::now() + Duration::from_secs(5));
+                            failed = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = failed {
+                    self.error(format!("loading history: {e}"));
+                }
+            }
+            Msg::Status(level, text) => self.status = Some((level, text, Instant::now())),
+        }
+    }
+
+    fn after_rooms_changed(&mut self) {
+        let selected_present = self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.rooms.iter().any(|r| r.room_id() == id));
+        if !selected_present && let Some(first) = self.rooms.front() {
+            let id = first.room_id().to_owned();
+            self.select(id);
+        }
+        // An invite we accepted (here or elsewhere): reopen as a real timeline.
+        let stale: Vec<OwnedRoomId> = self
+            .views
+            .iter()
+            .filter(|(id, v)| {
+                v.invite.is_some()
+                    && self
+                        .client
+                        .get_room(id)
+                        .is_some_and(|r| r.state() == RoomState::Joined)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.views.remove(&id);
+            if self.selected.as_ref() == Some(&id) {
+                self.open_view(id);
+            }
+        }
+    }
+
+    pub fn select(&mut self, id: OwnedRoomId) {
+        self.open_view(id.clone());
+        self.selected = Some(id);
+    }
+
+    fn open_view(&mut self, id: OwnedRoomId) {
+        if self.views.contains_key(&id) {
+            return;
+        }
+        let Some(room) = self.client.get_room(&id) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let rid = id.clone();
+        let task = tokio::spawn(async move {
+            if room.state() == RoomState::Invited {
+                let inviter = match room.invite_details().await {
+                    Ok(d) => match d.inviter {
+                        Some(m) => match m.display_name() {
+                            Some(n) => format!("{} ({})", sanitize::line(n), m.user_id()),
+                            None => m.user_id().to_string(),
+                        },
+                        None => d.inviter_id.to_string(),
+                    },
+                    Err(_) => "someone".to_owned(),
+                };
+                let _ = tx.send(Msg::Invite { room: rid, inviter });
+                return;
+            }
+            let timeline = match room.timeline().await {
+                Ok(t) => Arc::new(t),
+                Err(e) => {
+                    let _ = tx.send(Msg::Status(Level::Error, format!("opening room: {e}")));
+                    return;
+                }
+            };
+            let (items, mut stream) = timeline.subscribe().await;
+            let _ = tx.send(Msg::TimelineReady {
+                room: rid.clone(),
+                timeline,
+                items,
+            });
+            while let Some(diffs) = stream.next().await {
+                let msg = Msg::TimelineDiffs {
+                    room: rid.clone(),
+                    diffs,
+                };
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        self.views.insert(
+            id,
+            RoomView {
+                timeline: None,
+                items: Vector::new(),
+                invite: None,
+                scroll: 0,
+                wants_more: false,
+                paginating: false,
+                at_start: false,
+                retry_pagination_at: None,
+                last_receipt: None,
+                task,
+            },
+        );
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        self.rooms.iter().position(|r| r.room_id() == id)
+    }
+
+    fn select_offset(&mut self, delta: isize) {
+        let n = self.rooms.len();
+        if n == 0 {
+            return;
+        }
+        let i = self.selected_index().unwrap_or(0) as isize;
+        let j = (i + delta).rem_euclid(n as isize) as usize;
+        let id = self.rooms[j].room_id().to_owned();
+        self.select(id);
+    }
+
+    fn select_index(&mut self, i: usize) {
+        if let Some(r) = self.rooms.get(i) {
+            let id = r.room_id().to_owned();
+            self.select(id);
+        }
+    }
+
+    fn selected_view_mut(&mut self) -> Option<&mut RoomView> {
+        self.views.get_mut(self.selected.as_ref()?)
+    }
+
+    /// Work that depends on what the last draw showed: load older messages
+    /// when their top is on screen; mark the room read when its bottom is.
+    fn after_draw(&mut self) {
+        let focused = self.focused;
+        let tx = self.tx.clone();
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(v) = self.views.get_mut(&id) else {
+            return;
+        };
+        let Some(timeline) = v.timeline.clone() else {
+            return;
+        };
+        let retry_ok = v.retry_pagination_at.is_none_or(|t| Instant::now() >= t);
+        if v.wants_more && !v.paginating && !v.at_start && retry_ok {
+            v.paginating = true;
+            v.retry_pagination_at = None;
+            let tl = timeline.clone();
+            let tx = tx.clone();
+            let room = id.clone();
+            tokio::spawn(async move {
+                let result = tl
+                    .paginate_backwards(PAGE_EVENTS)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(Msg::Paginated { room, result });
+            });
+        }
+        if focused && v.scroll == 0 {
+            let latest = v
+                .items
+                .iter()
+                .rev()
+                .filter_map(|i| i.as_event())
+                .find_map(|e| e.event_id().map(ToOwned::to_owned));
+            if latest.is_some() && latest != v.last_receipt {
+                v.last_receipt = latest;
+                tokio::spawn(async move {
+                    if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
+                        tracing::warn!("sending read receipt: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    // ---- input ----
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(s) => {
+                if let Some(sw) = &mut self.switcher {
+                    sw.query.push_str(&sanitize::line(&s));
+                    sw.selected = 0;
+                } else {
+                    self.composer.insert_str(&s);
+                }
+            }
+            Event::FocusGained => self.focused = true,
+            Event::FocusLost => self.focused = false,
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        if std::mem::take(&mut self.prefix) {
+            match k.code {
+                KeyCode::Char('c') if ctrl => self.quit = true,
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.switcher = Some(Switcher {
+                        query: String::new(),
+                        selected: 0,
+                    })
+                }
+                KeyCode::Char('g') if ctrl => {}
+                _ => self.error("C-x: undefined key (C-x b: switch room, C-x C-c: quit)"),
+            }
+            return;
+        }
+        if self.switcher.is_some() {
+            self.on_switcher_key(k);
+            return;
+        }
+
+        match k.code {
+            // ---- global ----
+            KeyCode::Char('x') if ctrl => self.prefix = true,
+            KeyCode::Char('c') if ctrl => self.info("Quit with C-x C-c"),
+            KeyCode::Char('g') if ctrl => self.cancel(),
+            KeyCode::Esc => self.cancel(),
+            KeyCode::Char('l') if ctrl => self.clear_screen = true,
+            KeyCode::F(1) => self.show_help = true,
+            KeyCode::Char('?') if alt => self.show_help = true,
+            KeyCode::Char('p') if alt => self.select_offset(-1),
+            KeyCode::Char('n') if alt => self.select_offset(1),
+            KeyCode::Up if alt => self.select_offset(-1),
+            KeyCode::Down if alt => self.select_offset(1),
+            KeyCode::Char(c @ '0'..='9') if alt => {
+                let n = c.to_digit(10).expect("digit") as usize;
+                self.select_index(if n == 0 { 9 } else { n - 1 });
+            }
+            KeyCode::PageUp => self.scroll(true),
+            KeyCode::Char('v') if alt => self.scroll(true),
+            KeyCode::PageDown => self.scroll(false),
+            KeyCode::Char('v') if ctrl => self.scroll(false),
+
+            // ---- sending ----
+            KeyCode::Enter if alt || shift => self.composer.insert_char('\n'),
+            KeyCode::Char('j') if ctrl => self.composer.insert_char('\n'),
+            KeyCode::Enter => self.submit(),
+
+            // ---- editing ----
+            KeyCode::Char('a') if ctrl => self.composer.line_start(),
+            KeyCode::Home => self.composer.line_start(),
+            KeyCode::Char('e') if ctrl => self.composer.line_end(),
+            KeyCode::End => self.composer.line_end(),
+            KeyCode::Char('b') if ctrl => self.composer.left(),
+            KeyCode::Char('f') if ctrl => self.composer.right(),
+            KeyCode::Left if ctrl || alt => self.composer.word_left(),
+            KeyCode::Right if ctrl || alt => self.composer.word_right(),
+            KeyCode::Left => self.composer.left(),
+            KeyCode::Right => self.composer.right(),
+            KeyCode::Char('b') if alt => self.composer.word_left(),
+            KeyCode::Char('f') if alt => self.composer.word_right(),
+            KeyCode::Char('<') if alt => self.composer.buffer_start(),
+            KeyCode::Char('>') if alt => self.composer.buffer_end(),
+            KeyCode::Char('p') if ctrl => self.composer_up(),
+            KeyCode::Up => self.composer_up(),
+            KeyCode::Char('n') if ctrl => self.composer_down(),
+            KeyCode::Down => self.composer_down(),
+            KeyCode::Char('d') if ctrl => self.composer.delete(),
+            KeyCode::Delete => self.composer.delete(),
+            KeyCode::Backspace if alt || ctrl => self.composer.kill_word_backward(),
+            KeyCode::Char('h') if ctrl => self.composer.backspace(),
+            KeyCode::Backspace => self.composer.backspace(),
+            KeyCode::Char('w') if ctrl => self.composer.kill_word_backward(),
+            KeyCode::Char('d') if alt => self.composer.kill_word(),
+            KeyCode::Char('k') if ctrl => self.composer.kill_line(),
+            KeyCode::Char('u') if ctrl => self.composer.kill_line_backward(),
+            KeyCode::Char('y') if ctrl => self.composer.yank(),
+            KeyCode::Char('t') if ctrl => self.composer.transpose(),
+            // C-/ and C-_ (sent as C-7 by most terminals).
+            KeyCode::Char('/' | '_' | '7') if ctrl => self.composer.undo(),
+            KeyCode::Tab => self.composer.insert_str("    "),
+            KeyCode::Char(c) if !ctrl && !alt => self.composer.insert_char(c),
+            _ => {}
+        }
+    }
+
+    fn composer_up(&mut self) {
+        if let Vertical::AtEdge = self.composer.up() {
+            self.composer.history_prev();
+        }
+    }
+
+    fn composer_down(&mut self) {
+        if let Vertical::AtEdge = self.composer.down() {
+            self.composer.history_next();
+        }
+    }
+
+    /// C-g: drop the status message and jump back to the newest messages.
+    fn cancel(&mut self) {
+        self.status = None;
+        if let Some(v) = self.selected_view_mut() {
+            v.scroll = 0;
+        }
+    }
+
+    fn scroll(&mut self, up: bool) {
+        let page = self.timeline_height.saturating_sub(2).max(1);
+        if let Some(v) = self.selected_view_mut() {
+            v.scroll = if up {
+                v.scroll + page
+            } else {
+                v.scroll.saturating_sub(page)
+            };
+        }
+    }
+
+    pub fn switcher_matches(&self) -> Vec<usize> {
+        let Some(sw) = &self.switcher else {
+            return Vec::new();
+        };
+        let terms: Vec<String> = sw.query.split_whitespace().map(str::to_lowercase).collect();
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let name = room_name(r).to_lowercase();
+                terms.iter().all(|t| name.contains(t.as_str()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn on_switcher_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let n = self.switcher_matches().len();
+        let Some(sw) = &mut self.switcher else { return };
+        match k.code {
+            KeyCode::Esc => self.switcher = None,
+            KeyCode::Char('g') if ctrl => self.switcher = None,
+            KeyCode::Enter => {
+                let matches = self.switcher_matches();
+                let pick = self
+                    .switcher
+                    .as_ref()
+                    .and_then(|sw| matches.get(sw.selected).copied());
+                self.switcher = None;
+                if let Some(i) = pick {
+                    self.select_index(i);
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                sw.selected = (sw.selected + 1).min(n.saturating_sub(1))
+            }
+            KeyCode::Char('n') if ctrl => sw.selected = (sw.selected + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::BackTab => sw.selected = sw.selected.saturating_sub(1),
+            KeyCode::Char('p') if ctrl => sw.selected = sw.selected.saturating_sub(1),
+            KeyCode::Backspace => {
+                sw.query.pop();
+                sw.selected = 0;
+            }
+            KeyCode::Char('u') if ctrl => {
+                sw.query.clear();
+                sw.selected = 0;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                sw.query.push(c);
+                sw.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    // ---- sending and commands ----
+
+    fn submit(&mut self) {
+        let text = self.composer.text();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('/')
+            && !cmd.starts_with('/')
+        {
+            let cmd = cmd.to_owned();
+            if self.command(&cmd) {
+                self.composer.take();
+            }
+            return;
+        }
+        // "//text" sends "/text".
+        let body = text.strip_prefix('/').unwrap_or(&text).to_owned();
+        if self.send(RoomMessageEventContent::text_markdown(&body)) {
+            self.composer.take();
+        }
+    }
+
+    /// Send to the selected room; false (and the text stays) if we can't.
+    fn send(&mut self, content: RoomMessageEventContent) -> bool {
+        let Some(v) = self.selected_view_mut() else {
+            self.error("No room selected");
+            return false;
+        };
+        if v.invite.is_some() {
+            self.error("You're invited to this room: /join to accept, /leave to decline");
+            return false;
+        }
+        let Some(timeline) = v.timeline.clone() else {
+            self.error("This room is still loading");
+            return false;
+        };
+        v.scroll = 0;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            // Failures also show on the message itself (local echo).
+            if let Err(e) = timeline.send(content.into()).await {
+                let _ = tx.send(Msg::Status(Level::Error, format!("sending: {e}")));
+            }
+        });
+        true
+    }
+
+    /// Run a `/command`. Returns whether the input should be cleared.
+    fn command(&mut self, line: &str) -> bool {
+        let (name, arg) = match line.split_once(char::is_whitespace) {
+            Some((n, a)) => (n, a.trim()),
+            None => (line, ""),
+        };
+        match name {
+            "me" if !arg.is_empty() => self.send(RoomMessageEventContent::emote_markdown(arg)),
+            "join" => {
+                self.join(arg);
+                true
+            }
+            "leave" | "part" => {
+                self.leave();
+                true
+            }
+            "quit" => {
+                self.quit = true;
+                true
+            }
+            "help" => {
+                self.show_help = true;
+                true
+            }
+            _ => {
+                self.error(format!(
+                    "Unknown command /{name} (F1 for help; // to send a leading /)"
+                ));
+                false
+            }
+        }
+    }
+
+    /// `/join`: accept the selected invite; `/join #room:server`: join that.
+    fn join(&mut self, arg: &str) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        if arg.is_empty() {
+            let Some(room) = self.selected.as_ref().and_then(|id| client.get_room(id)) else {
+                self.error("Usage: /join #room:server");
+                return;
+            };
+            if room.state() != RoomState::Invited {
+                self.error("Usage: /join #room:server");
+                return;
+            }
+            self.info("Joining…");
+            tokio::spawn(async move {
+                if let Err(e) = room.join().await {
+                    let _ = tx.send(Msg::Status(Level::Error, format!("joining: {e}")));
+                }
+            });
+            return;
+        }
+        let Ok(id) = OwnedRoomOrAliasId::try_from(arg) else {
+            self.error("Expected a room address (#room:server) or ID (!id:server)");
+            return;
+        };
+        self.info(format!("Joining {id}…"));
+        tokio::spawn(async move {
+            let msg = match client.join_room_by_id_or_alias(&id, &[]).await {
+                Ok(_) => Msg::Status(Level::Info, format!("Joined {id}")),
+                Err(e) => Msg::Status(Level::Error, format!("joining {id}: {e}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn leave(&mut self) {
+        let Some(room) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.client.get_room(id))
+        else {
+            self.error("No room selected");
+            return;
+        };
+        let name = room
+            .cached_display_name()
+            .map(|n| sanitize::line(&n.to_string()))
+            .unwrap_or_else(|| room.room_id().to_string());
+        let tx = self.tx.clone();
+        self.info(format!("Leaving {name}…"));
+        tokio::spawn(async move {
+            let msg = match room.leave().await {
+                Ok(()) => Msg::Status(Level::Info, format!("Left {name}")),
+                Err(e) => Msg::Status(Level::Error, format!("leaving {name}: {e}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+}
+
+/// A room's name for display: sanitized, falling back to its ID.
+pub fn room_name(room: &RoomListItem) -> String {
+    match room.cached_display_name() {
+        Some(n) => sanitize::line(&n.to_string()),
+        None => room.room_id().to_string(),
+    }
+}

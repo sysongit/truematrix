@@ -1,0 +1,224 @@
+//! Turn timeline events into sanitized, display-ready text.
+//!
+//! Shared by the TUI and the `tail` command. Everything that comes from other
+//! users (bodies, display names, room names) goes through `sanitize` here, so
+//! callers only ever handle safe strings.
+
+use jiff::Zoned;
+use matrix_sdk::ruma::OwnedUserId;
+use matrix_sdk::ruma::events::StateEventContentChange;
+use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk_ui::timeline::{
+    AnyOtherStateEventContentChange, EventSendState, EventTimelineItem, MembershipChange,
+    MsgLikeKind, TimelineDetails, TimelineItemContent,
+};
+
+use crate::sanitize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A normal text message.
+    Text,
+    /// A bot / automated notice.
+    Notice,
+    /// `/me` action: shown as "* sender body".
+    Emote,
+    /// Image, file, audio, video, location: body is a short description.
+    Media,
+    /// Room events (membership, name, topic...): body is a full sentence.
+    Info,
+    /// Something we can't show (deleted, undecryptable, unsupported).
+    Placeholder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendState {
+    Sent,
+    Sending,
+    Failed,
+}
+
+pub struct Event {
+    pub time: Option<Zoned>,
+    pub sender_id: OwnedUserId,
+    /// Display name, with the user ID added when the name is ambiguous.
+    pub sender: String,
+    pub kind: Kind,
+    /// Sanitized; may contain newlines.
+    pub body: String,
+    pub edited: bool,
+    pub state: SendState,
+}
+
+pub fn event(ev: &EventTimelineItem) -> Event {
+    let time = jiff::Timestamp::from_millisecond(ev.timestamp().get().into())
+        .ok()
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()));
+    let sender = sender_name(ev);
+    let state = match ev.send_state() {
+        None | Some(EventSendState::Sent { .. }) => SendState::Sent,
+        Some(EventSendState::NotSentYet { .. }) => SendState::Sending,
+        Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
+    };
+    let (kind, body, edited) = content(ev, &sender);
+    Event {
+        time,
+        sender_id: ev.sender().to_owned(),
+        sender,
+        kind,
+        body,
+        edited,
+        state,
+    }
+}
+
+/// Display names are chosen by users, so two people can pick the same one:
+/// the SDK flags that, and we show the user ID next to it.
+fn sender_name(ev: &EventTimelineItem) -> String {
+    match ev.sender_profile() {
+        TimelineDetails::Ready(p) => match &p.display_name {
+            Some(name) if p.display_name_ambiguous => {
+                format!("{} ({})", sanitize::line(name), ev.sender())
+            }
+            Some(name) if !name.trim().is_empty() => sanitize::line(name),
+            _ => ev.sender().to_string(),
+        },
+        _ => ev.sender().to_string(),
+    }
+}
+
+fn content(ev: &EventTimelineItem, sender: &str) -> (Kind, String, bool) {
+    match ev.content() {
+        TimelineItemContent::MsgLike(ml) => match &ml.kind {
+            MsgLikeKind::Message(m) => {
+                let (kind, body) = match m.msgtype() {
+                    MessageType::Text(t) => (Kind::Text, sanitize::multiline(&t.body)),
+                    MessageType::Notice(t) => (Kind::Notice, sanitize::multiline(&t.body)),
+                    MessageType::Emote(t) => (Kind::Emote, sanitize::multiline(&t.body)),
+                    MessageType::Image(i) => (Kind::Media, media("image", &i.body)),
+                    MessageType::File(f) => (Kind::Media, media("file", &f.body)),
+                    MessageType::Audio(a) => (Kind::Media, media("audio", &a.body)),
+                    MessageType::Video(v) => (Kind::Media, media("video", &v.body)),
+                    MessageType::Location(l) => (Kind::Media, media("location", &l.body)),
+                    other => (
+                        Kind::Placeholder,
+                        format!("[{}]", sanitize::line(other.msgtype())),
+                    ),
+                };
+                (kind, body, m.is_edited())
+            }
+            MsgLikeKind::Redacted => (Kind::Placeholder, "message deleted".into(), false),
+            MsgLikeKind::UnableToDecrypt(_) => (
+                Kind::Placeholder,
+                "encrypted: waiting for the decryption key".into(),
+                false,
+            ),
+            MsgLikeKind::Sticker(s) => (Kind::Media, media("sticker", &s.content().body), false),
+            MsgLikeKind::Poll(_) => (Kind::Placeholder, "poll (not supported yet)".into(), false),
+            _ => (Kind::Placeholder, "unsupported message".into(), false),
+        },
+        TimelineItemContent::MembershipChange(m) => {
+            let who = m
+                .display_name()
+                .map(|n| sanitize::line(&n))
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| m.user_id().to_string());
+            let text = match m.change() {
+                Some(MembershipChange::Joined) => format!("{who} joined"),
+                Some(MembershipChange::Left) => format!("{who} left"),
+                Some(MembershipChange::Invited) => format!("{sender} invited {who}"),
+                Some(MembershipChange::InvitationAccepted) => format!("{who} accepted the invite"),
+                Some(MembershipChange::InvitationRejected) => format!("{who} declined the invite"),
+                Some(MembershipChange::InvitationRevoked) => {
+                    format!("{sender} withdrew {who}'s invite")
+                }
+                Some(MembershipChange::Kicked) => format!("{sender} removed {who}"),
+                Some(MembershipChange::Banned | MembershipChange::KickedAndBanned) => {
+                    format!("{sender} banned {who}")
+                }
+                Some(MembershipChange::Unbanned) => format!("{sender} unbanned {who}"),
+                Some(MembershipChange::Knocked) => format!("{who} asked to join"),
+                Some(MembershipChange::KnockAccepted) => format!("{sender} let {who} in"),
+                Some(MembershipChange::KnockRetracted) => {
+                    format!("{who} no longer asks to join")
+                }
+                Some(MembershipChange::KnockDenied) => format!("{sender} refused {who}"),
+                _ => format!("{who}'s membership changed"),
+            };
+            (Kind::Info, text, false)
+        }
+        TimelineItemContent::ProfileChange(p) => {
+            let text = match p.displayname_change() {
+                Some(c) => match (&c.old, &c.new) {
+                    (_, Some(new)) => {
+                        format!("{} is now known as {}", p.user_id(), sanitize::line(new))
+                    }
+                    (_, None) => format!("{} removed their display name", p.user_id()),
+                },
+                None => format!("{sender} changed their avatar"),
+            };
+            (Kind::Info, text, false)
+        }
+        TimelineItemContent::OtherState(s) => {
+            (Kind::Info, state_change(sender, s.content()), false)
+        }
+        _ => (Kind::Placeholder, "unsupported event".into(), false),
+    }
+}
+
+fn media(what: &str, body: &str) -> String {
+    format!("[{what}: {}]", sanitize::line(body))
+}
+
+fn state_change(sender: &str, c: &AnyOtherStateEventContentChange) -> String {
+    use AnyOtherStateEventContentChange as C;
+    match c {
+        C::RoomCreate(_) => format!("{sender} created the room"),
+        C::RoomName(StateEventContentChange::Original { content, .. }) => {
+            format!(
+                "{sender} renamed the room to \"{}\"",
+                sanitize::line(&content.name)
+            )
+        }
+        C::RoomTopic(StateEventContentChange::Original { content, .. }) => {
+            format!(
+                "{sender} set the topic to \"{}\"",
+                sanitize::line(&content.topic)
+            )
+        }
+        C::RoomEncryption(_) => format!("{sender} turned on end-to-end encryption"),
+        C::RoomAvatar(_) => format!("{sender} changed the room avatar"),
+        C::RoomJoinRules(_) => format!("{sender} changed who can join"),
+        C::RoomHistoryVisibility(_) => format!("{sender} changed who can read history"),
+        C::RoomPowerLevels(_) => format!("{sender} changed permissions"),
+        C::RoomCanonicalAlias(_) => format!("{sender} changed the room address"),
+        C::RoomTombstone(_) => format!("{sender} upgraded this room"),
+        C::RoomPinnedEvents(_) => format!("{sender} changed the pinned messages"),
+        other => format!("{sender} changed the room ({})", other.event_type()),
+    }
+}
+
+/// One line for `tail`: `2026-01-02 13:37 <sender> body`.
+pub fn plain_line(ev: &Event) -> String {
+    let time = ev
+        .time
+        .as_ref()
+        .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "????-??-?? ??:??".to_owned());
+    let mut out = match ev.kind {
+        Kind::Info => format!("{time} -- {}", ev.body),
+        Kind::Emote => format!("{time} * {} {}", ev.sender, ev.body),
+        Kind::Placeholder => format!("{time} <{}> [{}]", ev.sender, ev.body),
+        _ => format!("{time} <{}> {}", ev.sender, ev.body),
+    };
+    if ev.edited {
+        out.push_str(" (edited)");
+    }
+    match ev.state {
+        SendState::Sent => {}
+        SendState::Sending => out.push_str(" (sending)"),
+        SendState::Failed => out.push_str(" (failed to send)"),
+    }
+    // Indent continuation lines under the message.
+    out.replace('\n', "\n                     ")
+}

@@ -13,6 +13,8 @@ a key is rejected: the config layout has moved between releases.
 ```toml
 [global]
 server_name = "example.org"
+# Optional: tuwunel appends " 💕" to new users' display names by default.
+new_user_displayname_suffix = ""
 
 [global.authentication.oidc]
 # Let the built-in OAuth server authenticate against tuwunel's own accounts.

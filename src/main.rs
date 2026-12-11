@@ -5,10 +5,13 @@
 mod account;
 mod commands;
 mod login;
+mod render;
 mod sanitize;
 mod session;
+mod sync;
+mod tui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -28,8 +31,9 @@ struct Cli {
     #[arg(long, env = "TRUEMATRIX_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
 
+    /// Without a command: open the full-screen interface.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -83,17 +87,42 @@ enum Command {
 /// real failures reach us as errors anyway. `RUST_LOG` overrides this.
 const DEFAULT_LOG_FILTER: &str = "warn,matrix_sdk::http_client=off";
 
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
+}
+
+/// Log to `truematrix.log` in the account dir (the TUI owns the screen).
+/// Replaced at each start; private to the user like the rest of the dir.
+fn log_to_file(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("truematrix.log");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file))
+        .init();
+    Ok(path)
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let cli = Cli::parse();
+    if cli.command.is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(log_filter())
+            .with_writer(std::io::stderr)
+            .init();
+    }
 
-    let code = match run(Cli::parse()).await {
+    let code = match run(cli).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Error: {e:#}");
@@ -112,7 +141,16 @@ async fn run(cli: Cli) -> Result<()> {
         None => Account::default_dir()?,
     };
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        let account = Account::open(&data_dir)?;
+        log_to_file(&data_dir)?;
+        let passphrase = prompt_passphrase(false)?;
+        let session = Session::restore(account, &passphrase).await?;
+        drop(passphrase);
+        return tui::run(session).await;
+    };
+
+    match command {
         Command::ServerInfo { server } => server_info(&server).await,
         Command::Login {
             server,

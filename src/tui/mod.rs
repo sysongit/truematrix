@@ -1,0 +1,187 @@
+//! The full-screen interface.
+
+mod app;
+mod composer;
+mod ui;
+mod wrap;
+
+use std::io::{Stdout, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
+};
+use futures_util::StreamExt;
+use matrix_sdk::Client;
+use matrix_sdk_ui::room_list_service::{self, RoomListService, filters};
+use matrix_sdk_ui::sync_service::{self, SyncService};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+use crate::session::Session;
+use crate::sync;
+use app::{App, Level, Msg};
+
+pub async fn run(session: Session) -> Result<()> {
+    let client = session.client.clone();
+    // Offline mode: on network errors the sync service waits for the server
+    // to come back and restarts by itself, instead of stopping for good.
+    let sync = Arc::new(
+        SyncService::builder(client.clone())
+            .with_offline_mode()
+            .build()
+            .await
+            .context("creating sync service")?,
+    );
+    let (tx, rx) = mpsc::unbounded_channel();
+    spawn_room_list(sync.room_list_service(), tx.clone());
+    spawn_sync_watch(sync.clone(), tx.clone());
+    spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
+    sync.start().await;
+
+    let mut term = Term::enter().context("setting up the terminal")?;
+    let mut app = App::new(client, tx);
+    let res = app.run(&mut term.terminal, rx).await;
+    drop(term);
+    sync::stop_sync(&sync).await;
+    res
+}
+
+/// Feed the room list (non-left rooms, newest activity first) to the app.
+fn spawn_room_list(rls: Arc<RoomListService>, tx: UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let all = match rls.all_rooms().await {
+            Ok(all) => all,
+            Err(e) => {
+                let _ = tx.send(Msg::Status(Level::Error, format!("room list: {e}")));
+                return;
+            }
+        };
+        let (stream, controller) = all.entries_with_dynamic_adapters(10_000);
+        controller.set_filter(Box::new(filters::new_filter_all(vec![
+            Box::new(filters::new_filter_non_left()),
+            Box::new(filters::new_filter_deduplicate_versions()),
+            // Spaces get their own view later (step 5); hide them for now.
+            Box::new(filters::new_filter_not(Box::new(
+                filters::new_filter_space(),
+            ))),
+        ])));
+        let mut stream = std::pin::pin!(stream);
+        while let Some(diffs) = stream.next().await {
+            if tx.send(Msg::Rooms(diffs)).is_err() {
+                break;
+            }
+        }
+        drop(controller);
+    });
+}
+
+/// Report connection state; restart sync after an unexpected error.
+fn spawn_sync_watch(sync: Arc<SyncService>, tx: UnboundedSender<Msg>) {
+    let mut list_state = sync.room_list_service().state();
+    let tx2 = tx.clone();
+    tokio::spawn(async move {
+        while let Some(s) = list_state.next().await {
+            let running = s == room_list_service::State::Running;
+            if tx2.send(Msg::ListRunning(running)).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut state = sync.state();
+        while let Some(s) = state.next().await {
+            let error = matches!(s, sync_service::State::Error(_));
+            if tx.send(Msg::SyncState(s)).is_err() {
+                break;
+            }
+            if error {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                sync.start().await;
+            }
+        }
+    });
+}
+
+/// Once connected, make sure our device keys reached the server.
+fn spawn_key_check(rls: Arc<RoomListService>, client: Client, tx: UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let mut state = rls.state();
+        while let Some(s) = state.next().await {
+            if s == room_list_service::State::Running {
+                break;
+            }
+        }
+        if let Err(e) = sync::ensure_keys_uploaded(&client).await {
+            let _ = tx.send(Msg::Status(Level::Error, format!("{e:#}")));
+        }
+    });
+}
+
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Raw mode, alternate screen, bracketed paste, focus events; and, where the
+/// terminal supports it (kitty, foot, wezterm...), unambiguous key codes so
+/// that e.g. Shift+Enter can be told apart from Enter. Undone on drop and on
+/// panic.
+struct Term {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+impl Term {
+    fn enter() -> Result<Self> {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            previous(info);
+        }));
+        enable_raw_mode()?;
+        let mut out = stdout();
+        execute!(
+            out,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableFocusChange
+        )?;
+        if matches!(supports_keyboard_enhancement(), Ok(true)) {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+        }
+        let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn restore_terminal() {
+    let mut out = stdout();
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        out,
+        DisableFocusChange,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    let _ = disable_raw_mode();
+}

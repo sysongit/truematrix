@@ -3,13 +3,37 @@
 A terminal Matrix client: one static Linux executable, a full-screen TUI,
 end-to-end encryption.
 
-Status: early development. Login, encrypted messaging and session handling
-work from the command line; the full-screen interface is next.
+Status: early development. Login, encrypted messaging, the room list and
+timeline work; verification, key backup, replies, reactions, threads and
+media are next.
 
 ## Usage
 
 ```sh
 truematrix login example.org        # OAuth device code (preferred) or password
+truematrix                          # full-screen interface
+```
+
+In the interface (F1 shows this too):
+
+| Keys | |
+|---|---|
+| Enter / M-Enter, C-j | send / new line |
+| C-x b | switch room (type to filter) |
+| M-p, M-n, M-1 … M-0 | previous, next, n-th room |
+| PageUp, PageDown (M-v, C-v) | scroll; C-g jumps back to the newest |
+| C-a C-e C-b C-f M-b M-f | move |
+| C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |
+| ↑ ↓ | lines, then history of sent messages |
+| C-x C-c | quit |
+
+Messages are markdown. Commands: `/me`, `/join [#room:server]` (also accepts
+an invite), `/leave` (also declines one), `//text` to send a leading slash.
+Logs go to `truematrix.log` in the data directory.
+
+Command-line tools, for scripting and debugging:
+
+```sh
 truematrix rooms
 truematrix join '#room:example.org'
 truematrix send 'Room name' 'Hello **world**'    # markdown
