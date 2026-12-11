@@ -10,7 +10,8 @@ reactions, threads and media are next.
 ## Usage
 
 ```sh
-truematrix login example.org        # OAuth device code (preferred) or password
+truematrix login example.org        # OAuth device code (preferred) or password; then opens the interface
+                                    # (just running `truematrix` the first time asks for the server too)
 truematrix                          # full-screen interface
 ```
 

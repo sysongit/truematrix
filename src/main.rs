@@ -59,6 +59,9 @@ enum Command {
         /// Username, for password login (asked if missing).
         #[arg(long)]
         user: Option<String>,
+        /// Just log in; don't open the interface afterwards.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Log out: delete this device on the server and all local data.
     Logout,
@@ -134,6 +137,23 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
 
 /// Log to `truematrix.log` in the account dir (the TUI owns the screen).
 /// Replaced at each start; private to the user like the rest of the dir.
+/// Ask for one line on the terminal.
+fn prompt_line(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    loop {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            anyhow::bail!("no input");
+        }
+        let line = line.trim();
+        if !line.is_empty() {
+            return Ok(line.to_owned());
+        }
+    }
+}
+
 fn log_to_file(dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join("truematrix.log");
@@ -155,7 +175,9 @@ fn log_to_file(dir: &Path) -> Result<PathBuf> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    if cli.command.is_some() {
+    // Logging in continues into the interface: log to the file then.
+    let opens_tui = matches!(cli.command, Some(Command::Login { no_open: false, .. }));
+    if cli.command.is_some() && !opens_tui {
         tracing_subscriber::fmt()
             .with_env_filter(log_filter())
             .with_writer(std::io::stderr)
@@ -184,6 +206,13 @@ async fn run(cli: Cli) -> Result<()> {
     let Some(command) = cli.command else {
         let account = Account::open(&data_dir)?;
         log_to_file(&data_dir)?;
+        if !account.has_session() {
+            // First run: log in, then straight into the interface.
+            println!("Welcome to truematrix. Let's log in.");
+            let server = prompt_line("Homeserver (for example matrix.org): ")?;
+            let session = login::login(account, &server, login::Method::Auto, None).await?;
+            return tui::run(session, cli.images).await;
+        }
         let passphrase = prompt_passphrase(false)?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
@@ -196,11 +225,17 @@ async fn run(cli: Cli) -> Result<()> {
             server,
             method,
             user,
+            no_open,
         } => {
             let account = Account::open(&data_dir)?;
-            login::login(account, &server, method, user)
-                .await
-                .map(|_| ())
+            if !no_open {
+                log_to_file(&data_dir)?;
+            }
+            let session = login::login(account, &server, method, user).await?;
+            if no_open || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                return Ok(());
+            }
+            tui::run(session, cli.images).await
         }
         command => {
             let account = Account::open(&data_dir)?;
