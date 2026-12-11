@@ -7,6 +7,7 @@ mod commands;
 mod e2ee;
 mod login;
 mod media;
+mod names;
 mod render;
 mod sanitize;
 mod session;

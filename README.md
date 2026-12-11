@@ -43,6 +43,8 @@ Messages are markdown. Commands:
 | `/create name` | new private, encrypted room |
 | `/invite @user:server` | invite someone to this room |
 | `/upload path` | send a file (as a reply when replying) |
+| `/nick @user:server [name]` | your own name for someone (`n` on a selected message too) |
+| `/label [name]` | your own name for this room |
 | `/verify` | verify this device with another of yours |
 | `/verify @user:server` | verify someone else (in your direct messages with them) |
 | `/encryption` | the encryption panel (`C-x e`) |

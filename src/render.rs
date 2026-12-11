@@ -197,6 +197,9 @@ fn sender_name(ev: &EventTimelineItem) -> String {
 }
 
 fn profile_name(profile: &TimelineDetails<Profile>, user: &UserId) -> String {
+    if let Some(n) = crate::names::user(user) {
+        return n;
+    }
     match profile {
         TimelineDetails::Ready(p) => match &p.display_name {
             Some(name) if p.display_name_ambiguous => {

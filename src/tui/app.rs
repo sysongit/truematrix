@@ -73,6 +73,8 @@ pub enum Msg {
     SelectRoom(OwnedRoomId),
     /// The spaces we're in, each with the rooms in it.
     Spaces(Vec<SpaceFilter>),
+    /// Something shown changed (e.g. your names for people): redraw.
+    Redraw,
     /// A line for the open info popup, looked up in the background.
     AppendInfo(String),
     /// A downloaded attachment, ready to hand to its application.
@@ -335,6 +337,7 @@ impl App {
             Msg::OpenFile(path) => self.on_open_file(path),
             Msg::ImageLoaded { key, res } => self.images.loaded(key, res),
             Msg::Spaces(spaces) => self.on_spaces(spaces),
+            Msg::Redraw => {}
             Msg::AppendInfo(line) => {
                 if let Some(Modal::Info { lines, .. }) = &mut self.modal {
                     lines.push(line);
@@ -564,6 +567,10 @@ impl App {
                         Ok(users) => {
                             let mut names = Vec::new();
                             for u in users {
+                                if let Some(n) = crate::names::user(&u) {
+                                    names.push(n);
+                                    continue;
+                                }
                                 let name = match room.get_member(&u).await {
                                     Ok(Some(m)) => m
                                         .display_name()
@@ -1001,6 +1008,14 @@ impl App {
                 self.upload(arg);
                 true
             }
+            "nick" => {
+                self.nick(arg);
+                true
+            }
+            "label" => {
+                self.label(arg);
+                true
+            }
             "create" => {
                 self.create_room(arg);
                 true
@@ -1077,6 +1092,25 @@ impl App {
 
 /// A room's name for display: sanitized, falling back to its ID.
 pub fn room_name(room: &RoomListItem) -> String {
+    display_room_name(room)
+}
+
+/// A room's name for display: your label for it, or its own name.
+pub fn display_room_name(room: &matrix_sdk::Room) -> String {
+    if let Some(n) = crate::names::room(room.room_id()) {
+        return n;
+    }
+    // A direct chat with one person you named: their name.
+    let targets = room.direct_targets();
+    if targets.len() == 1
+        && let Some(n) = targets
+            .iter()
+            .next()
+            .and_then(|t| t.as_user_id())
+            .and_then(crate::names::user)
+    {
+        return n;
+    }
     match room.cached_display_name() {
         Some(n) => sanitize::line(&n.to_string()),
         None => room.room_id().to_string(),

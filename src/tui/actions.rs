@@ -20,7 +20,7 @@ use super::app::{App, Level, Msg};
 use super::modal::{Modal, Purpose};
 use std::path::PathBuf;
 
-use crate::{media, render, sanitize};
+use crate::{media, names, render};
 
 /// What Enter does with the composer text.
 #[derive(Clone, Default)]
@@ -171,6 +171,16 @@ impl App {
             KeyCode::Char('i') => self.show_details(),
             KeyCode::Char('s') => self.save_attachment(),
             KeyCode::Char('t') => self.thread_selected(),
+            KeyCode::Char('n') if !ctrl && !alt => {
+                if let Some(ev) = self.selected_event() {
+                    let user = ev.sender().to_owned();
+                    let text = crate::names::user(&user).unwrap_or_default();
+                    self.modal = Some(Modal::Input {
+                        purpose: Purpose::Nick(user),
+                        text,
+                    });
+                }
+            }
             KeyCode::Char('o') => self.open_attachment(),
             _ => {
                 self.clear_selection();
@@ -295,6 +305,48 @@ impl App {
             Some(root) => self.open_thread(root),
             None => self.error("This message isn't sent yet"),
         }
+    }
+
+    // ---- your own names ----
+
+    /// `/nick @user:server [name]`.
+    pub fn nick(&mut self, arg: &str) {
+        let (user, name) = match arg.split_once(char::is_whitespace) {
+            Some((u, n)) => (u, n.trim()),
+            None => (arg, ""),
+        };
+        let Some(user) = self.parse_user(
+            user,
+            "Usage: /nick @user:server [name] (or n on a selected message)",
+        ) else {
+            return;
+        };
+        self.set_name(names::Target::User(user), name);
+    }
+
+    /// `/label [name]`: for the room on screen.
+    pub fn label(&mut self, name: &str) {
+        let Some(room) = self.selected.clone() else {
+            self.error("No room selected");
+            return;
+        };
+        self.set_name(names::Target::Room(room), name);
+    }
+
+    pub fn set_name(&mut self, target: names::Target, name: &str) {
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        let name = Some(name.to_owned()).filter(|n| !n.trim().is_empty());
+        let done = if name.is_some() {
+            "Name saved"
+        } else {
+            "Name removed"
+        };
+        tokio::spawn(async move {
+            let _ = tx.send(match names::set(&client, target, name).await {
+                Ok(()) => Msg::Status(Level::Info, done.into()),
+                Err(e) => Msg::Status(Level::Error, format!("{e:#}")),
+            });
+        });
     }
 
     // ---- attachments ----
@@ -602,10 +654,7 @@ impl App {
             self.error("No room selected");
             return;
         };
-        let name = room
-            .cached_display_name()
-            .map(|n| sanitize::line(&n.to_string()))
-            .unwrap_or_else(|| room.room_id().to_string());
+        let name = super::app::display_room_name(&room);
         let what = if room.state() == RoomState::Invited {
             format!("Decline the invite to {name}? [y/n]")
         } else {

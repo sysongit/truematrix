@@ -60,6 +60,8 @@ pub enum Purpose {
     React(TimelineEventItemId),
     /// A file to send.
     Upload,
+    /// Your own name for someone.
+    Nick(matrix_sdk::ruma::OwnedUserId),
 }
 
 impl Purpose {
@@ -70,6 +72,7 @@ impl Purpose {
             Purpose::ConfirmReset => " Reset encryption identity ",
             Purpose::React(_) => " React ",
             Purpose::Upload => " Send a file ",
+            Purpose::Nick(_) => " Your name for them ",
         }
     }
 
@@ -414,6 +417,7 @@ impl App {
             }
             Purpose::React(item) => self.react(item, &text),
             Purpose::Upload => self.upload(text.trim()),
+            Purpose::Nick(user) => self.set_name(crate::names::Target::User(user), &text),
             Purpose::ConfirmReset => {
                 if text.trim() == "reset" {
                     self.spawn_op("Resetting encryption…", |c, ask| async move {
@@ -540,6 +544,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
                 Purpose::Password(_) => "Your account password, then Enter. Esc cancels.",
                 Purpose::React(_) => "An emoji, or a shortcode like :+1: :heart: :tada: :eyes:",
                 Purpose::Upload => "Path of the file (~ for your home folder)",
+                Purpose::Nick(_) => "Only you see it. Empty: back to their own name",
                 Purpose::ConfirmReset => {
                     "Creates a new identity: contacts see it changed, your other devices \
                      must be verified again, and messages you can't read now are lost. \

@@ -353,10 +353,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let Some(room) = app.selected.as_ref().and_then(|id| app.client.get_room(id)) else {
         return;
     };
-    let name = room
-        .cached_display_name()
-        .map(|n| sanitize::line(&n.to_string()))
-        .unwrap_or_else(|| room.room_id().to_string());
+    let name = super::app::display_room_name(&room);
     let encrypted = room.encryption_state().is_encrypted();
     let mut spans = vec![
         Span::raw(" "),
@@ -962,6 +959,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("  + / a", "react with 👍 / with another emoji"),
             ("  s / o", "save / open its file"),
             ("  i", "details: sender, time, encryption, who read it"),
+            ("  n", "your own name for the sender"),
             ("  Esc", "done"),
         ],
     ),

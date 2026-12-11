@@ -58,6 +58,11 @@ pub async fn run(session: Session, images: ImageMode) -> Result<()> {
     let (filter_tx, filter_rx) = mpsc::unbounded_channel();
     spawn_room_list(sync.room_list_service(), tx.clone(), filter_rx);
     spawn_spaces(client.clone(), tx.clone());
+    let redraw = tx.clone();
+    crate::names::start(&client, move || {
+        let _ = redraw.send(Msg::Redraw);
+    })
+    .await;
     spawn_sync_watch(sync.clone(), tx.clone());
     spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
     spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
