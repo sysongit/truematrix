@@ -184,14 +184,11 @@ impl App {
     }
 
     pub fn open_spaces(&mut self) {
-        let selected = match &self.space {
-            Some((id, _)) => self
-                .spaces
-                .iter()
-                .position(|s| &s.space_room.room_id == id)
-                .map_or(0, |i| i + 1),
-            None => 0,
-        };
+        let selected = self
+            .filter_choices()
+            .iter()
+            .position(|(_, _, f, _)| f == &self.filter)
+            .unwrap_or(0);
         self.modal = Some(Modal::Spaces { selected });
     }
 
@@ -316,18 +313,16 @@ impl App {
                 let ctrl = k
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL);
-                let n = self.spaces.len() + 1;
+                let choices = self.filter_choices();
+                let n = choices.len();
                 let selected = match k.code {
                     KeyCode::Up | KeyCode::Char('k') => (selected + n - 1) % n,
                     KeyCode::Char('p') if ctrl => (selected + n - 1) % n,
                     KeyCode::Down | KeyCode::Char('j') => (selected + 1) % n,
                     KeyCode::Char('n') if ctrl => (selected + 1) % n,
                     KeyCode::Enter => {
-                        let id = selected
-                            .checked_sub(1)
-                            .and_then(|i| self.spaces.get(i))
-                            .map(|s| s.space_room.room_id.clone());
-                        self.set_space(id);
+                        let f = choices.into_iter().nth(selected).and_then(|c| c.2);
+                        self.set_filter(f);
                         return;
                     }
                     _ if cancel => return,
@@ -588,38 +583,32 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             popup(f, area, " Please wait ", vec![Line::raw(text.clone())], 50);
         }
         Modal::Spaces { selected } => {
-            let active = app.space.as_ref().map(|(id, _)| id);
-            let item = |i: usize, label: String, on: bool| {
-                let mark = if on { "● " } else { "  " };
-                let line = Line::raw(format!("{mark}{label}"));
-                if i == *selected {
-                    line.style(Style::new().add_modifier(ratatui::style::Modifier::REVERSED))
-                } else {
-                    line
+            let mut lines = Vec::new();
+            let choices = app.filter_choices();
+            for (i, (label, level, f, color)) in choices.iter().enumerate() {
+                let mark = if f == &app.filter { "✓ " } else { "  " };
+                let indent = "  ".repeat(*level as usize);
+                let mut style = Style::new();
+                if let Some(c) = color {
+                    style = style.fg(*c);
                 }
-            };
-            let mut lines = vec![item(0, "All rooms".into(), active.is_none())];
-            for (i, s) in app.spaces.iter().enumerate() {
-                let indent = "  ".repeat(s.level as usize);
-                let label = format!(
-                    "{indent}{} ({})",
-                    sanitize::line(&s.space_room.display_name),
-                    s.descendants.len()
-                );
-                lines.push(item(i + 1, label, active == Some(&s.space_room.room_id)));
+                if i == *selected {
+                    style = style.add_modifier(ratatui::style::Modifier::REVERSED);
+                }
+                lines.push(Line::styled(format!("{mark}{indent}{label}"), style));
             }
-            if app.spaces.is_empty() {
+            if choices.len() == 1 {
                 lines.push(Line::styled(
-                    "  (you're not in any space)",
+                    "  (no spaces or bridged chats found yet)",
                     Style::new().dark_gray(),
                 ));
             }
             lines.push(Line::raw(""));
             lines.push(Line::styled(
-                "↑ ↓ choose, Enter show its rooms, Esc close",
+                "↑ ↓ choose, Enter show those rooms, Esc close",
                 Style::new().dark_gray(),
             ));
-            popup(f, area, " Spaces ", lines, 50);
+            popup(f, area, " Show rooms from ", lines, 50);
         }
         Modal::Confirm { text, .. } => {
             popup(f, area, " Confirm ", vec![Line::raw(text.clone())], 60);

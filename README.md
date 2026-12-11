@@ -28,7 +28,7 @@ In the interface (F1 shows this too):
 | C-a C-e C-b C-f M-b M-f | move |
 | C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |
 | ↑ ↓ | lines, then history of sent messages |
-| C-x s | spaces: show only the rooms of one space |
+| C-x s | show only the rooms of one space, or of one bridged network |
 | C-x e | encryption: set up, recovery key, verify this device |
 | C-x C-c | quit |
 
@@ -61,6 +61,11 @@ Threads: replies in a thread stay out of the room's timeline; the message
 that started it shows the number of replies and the latest one. `t` on a
 message opens its thread (or starts one), and what you send there goes into
 the thread; `C-g` goes back to the room.
+
+Bridges: rooms bridged to another network (Instagram, WhatsApp, Telegram…,
+as announced by the bridge's `m.bridge` event) get a dot in the network's
+colour in the room list and "via …" in the header, and `C-x s` can show
+only one network's rooms, or only plain Matrix rooms.
 
 Mouse: the wheel scrolls, clicking a room opens it, clicking a message
 selects it (then use the message keys). While the mouse is in use, most

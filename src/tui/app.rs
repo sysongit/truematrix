@@ -22,12 +22,14 @@ use matrix_sdk_ui::sync_service;
 use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineFocus, TimelineItem};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::style::Color;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use matrix_sdk::encryption::verification::VerificationRequest;
 
 use super::actions::Compose;
+use super::bridges::Network;
 use super::composer::{Composer, Vertical};
 use super::images::Images;
 use super::modal::{E2eeMsg, Modal, Purpose};
@@ -39,6 +41,22 @@ use crate::sanitize;
 const PAGE_EVENTS: u16 = 40;
 /// How long a status message stays up.
 const STATUS_TTL: Duration = Duration::from_secs(6);
+
+/// What the room list can be limited to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListFilter {
+    Space(OwnedRoomId),
+    /// Rooms bridged to this network (by protocol ID).
+    Network(String),
+    NotBridged,
+}
+
+/// For the room list task: only these rooms, or all but these.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomSet {
+    Only(Vec<OwnedRoomId>),
+    Except(Vec<OwnedRoomId>),
+}
 
 /// Screen positions from the last draw.
 #[derive(Default)]
@@ -87,6 +105,11 @@ pub enum Msg {
     SelectRoom(OwnedRoomId),
     /// The spaces we're in, each with the rooms in it.
     Spaces(Vec<SpaceFilter>),
+    /// A room turned out to be bridged to this network.
+    Network {
+        room: OwnedRoomId,
+        network: Network,
+    },
     /// Something shown changed (e.g. your names for people): redraw.
     Redraw,
     /// A line for the open info popup, looked up in the background.
@@ -155,9 +178,15 @@ pub struct App {
     /// The thread open in the selected room, if any.
     pub thread: Option<OwnedEventId>,
     pub spaces: Vec<SpaceFilter>,
-    /// The space the room list is limited to, and the rooms in it.
-    pub space: Option<(OwnedRoomId, Vec<OwnedRoomId>)>,
-    room_filter: UnboundedSender<Option<Vec<OwnedRoomId>>>,
+    /// What the room list is limited to (None: all rooms).
+    pub filter: Option<ListFilter>,
+    /// The room set last sent to the room list, to send only changes.
+    filter_sent: Option<RoomSet>,
+    room_filter: UnboundedSender<Option<RoomSet>>,
+    /// Bridged rooms and their network.
+    pub networks: HashMap<OwnedRoomId, Network>,
+    bridge_check: UnboundedSender<OwnedRoomId>,
+    bridge_asked: std::collections::HashSet<OwnedRoomId>,
     pub composer: Composer,
     pub connection: Connection,
     list_running: bool,
@@ -186,7 +215,8 @@ impl App {
         client: Client,
         tx: UnboundedSender<Msg>,
         images: Images,
-        room_filter: UnboundedSender<Option<Vec<OwnedRoomId>>>,
+        room_filter: UnboundedSender<Option<RoomSet>>,
+        bridge_check: UnboundedSender<OwnedRoomId>,
     ) -> Self {
         let own_user = client.user_id().expect("logged in").to_owned();
         Self {
@@ -198,8 +228,12 @@ impl App {
             views: HashMap::new(),
             thread: None,
             spaces: Vec::new(),
-            space: None,
+            filter: None,
+            filter_sent: None,
             room_filter,
+            networks: HashMap::new(),
+            bridge_check,
+            bridge_asked: Default::default(),
             composer: Composer::default(),
             connection: Connection::Connecting,
             list_running: false,
@@ -285,7 +319,16 @@ impl App {
                 for diff in diffs {
                     diff.apply(&mut self.rooms);
                 }
+                for r in &self.rooms {
+                    if self.bridge_asked.insert(r.room_id().to_owned()) {
+                        let _ = self.bridge_check.send(r.room_id().to_owned());
+                    }
+                }
                 self.after_rooms_changed();
+            }
+            Msg::Network { room, network } => {
+                self.networks.insert(room, network);
+                self.refresh_filter();
             }
             Msg::SyncState(s) => {
                 self.connection = match s {
@@ -405,34 +448,112 @@ impl App {
 
     fn on_spaces(&mut self, spaces: Vec<SpaceFilter>) {
         self.spaces = spaces;
-        // Keep the active space's room list in step with it.
-        if let Some((id, rooms)) = &self.space {
-            match self.spaces.iter().find(|s| &s.space_room.room_id == id) {
-                Some(s) if &s.descendants != rooms => {
-                    self.set_space(Some(id.clone()));
-                }
-                Some(_) => {}
-                None => self.set_space(None),
+        self.refresh_filter();
+    }
+
+    /// The rooms a filter stands for, if it still applies.
+    fn filter_rooms(&self, f: &ListFilter) -> Option<RoomSet> {
+        match f {
+            ListFilter::Space(id) => {
+                let s = self.spaces.iter().find(|s| &s.space_room.room_id == id)?;
+                Some(RoomSet::Only(s.descendants.clone()))
+            }
+            ListFilter::Network(nid) => Some(RoomSet::Only(
+                self.networks
+                    .iter()
+                    .filter(|(_, n)| &n.id == nid)
+                    .map(|(r, _)| r.clone())
+                    .collect(),
+            )),
+            ListFilter::NotBridged => {
+                Some(RoomSet::Except(self.networks.keys().cloned().collect()))
             }
         }
     }
 
-    /// Limit the room list to a space's rooms, or show all (None).
-    pub fn set_space(&mut self, id: Option<OwnedRoomId>) {
-        self.space = id.and_then(|id| {
-            let s = self.spaces.iter().find(|s| s.space_room.room_id == id)?;
-            Some((id, s.descendants.clone()))
-        });
-        let _ = self
-            .room_filter
-            .send(self.space.as_ref().map(|(_, rooms)| rooms.clone()));
+    /// Limit the room list (None: all rooms).
+    pub fn set_filter(&mut self, f: Option<ListFilter>) {
+        self.filter = f;
+        self.refresh_filter();
     }
 
-    /// The name of the space the room list is limited to.
-    pub fn space_name(&self) -> Option<String> {
-        let (id, _) = self.space.as_ref()?;
-        let s = self.spaces.iter().find(|s| &s.space_room.room_id == id)?;
-        Some(sanitize::line(&s.space_room.display_name))
+    /// Keep the room list's filter in step with spaces and networks.
+    fn refresh_filter(&mut self) {
+        let mut set = None;
+        if let Some(f) = &self.filter {
+            set = self.filter_rooms(f);
+            if set.is_none() {
+                // The space is gone.
+                self.filter = None;
+            }
+        }
+        if let Some(RoomSet::Only(v) | RoomSet::Except(v)) = &mut set {
+            v.sort();
+        }
+        if set != self.filter_sent {
+            self.filter_sent = set.clone();
+            let _ = self.room_filter.send(set);
+        }
+    }
+
+    /// What the room list is limited to, for its title.
+    pub fn filter_title(&self) -> Option<(String, Color)> {
+        match self.filter.as_ref()? {
+            ListFilter::Space(id) => {
+                let s = self.spaces.iter().find(|s| &s.space_room.room_id == id)?;
+                Some((
+                    format!("◆ {}", sanitize::line(&s.space_room.display_name)),
+                    Color::LightCyan,
+                ))
+            }
+            ListFilter::Network(nid) => {
+                let n = self.networks.values().find(|n| &n.id == nid)?;
+                Some((format!("● {}", n.name), n.color()))
+            }
+            ListFilter::NotBridged => Some(("Matrix rooms (not bridged)".into(), Color::LightCyan)),
+        }
+    }
+
+    /// The choices in the C-x s picker: (label, indent, its filter, colour).
+    pub fn filter_choices(&self) -> Vec<(String, u8, Option<ListFilter>, Option<Color>)> {
+        let mut v = vec![("All rooms".to_owned(), 0, None, None)];
+        for s in &self.spaces {
+            v.push((
+                format!(
+                    "◆ {} ({})",
+                    sanitize::line(&s.space_room.display_name),
+                    s.descendants.len()
+                ),
+                s.level,
+                Some(ListFilter::Space(s.space_room.room_id.clone())),
+                None,
+            ));
+        }
+        let mut nets: Vec<(&Network, usize)> = Vec::new();
+        for n in self.networks.values() {
+            match nets.iter_mut().find(|(m, _)| m.id == n.id) {
+                Some((_, c)) => *c += 1,
+                None => nets.push((n, 1)),
+            }
+        }
+        nets.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        for (n, count) in &nets {
+            v.push((
+                format!("● {} ({count})", n.name),
+                0,
+                Some(ListFilter::Network(n.id.clone())),
+                Some(n.color()),
+            ));
+        }
+        if !nets.is_empty() {
+            v.push((
+                "Matrix rooms (not bridged)".into(),
+                0,
+                Some(ListFilter::NotBridged),
+                None,
+            ));
+        }
+        v
     }
 
     /// The timeline on screen.

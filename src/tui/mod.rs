@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod bridges;
 mod cmds;
 mod images;
 
@@ -34,7 +35,6 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use matrix_sdk::Client;
-use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::{self, RoomListService, filters};
 use matrix_sdk_ui::spaces::{SpaceFilter, SpaceService};
@@ -77,7 +77,8 @@ pub async fn run(session: Session, opts: Options) -> Result<()> {
     let mut term = Term::enter(opts.mouse).context("setting up the terminal")?;
     // Asks the terminal about graphics: before reading any key events.
     let images = images::Images::new(opts.images);
-    let mut app = App::new(client, tx, images, filter_tx);
+    let bridge_check = bridges::spawn(client.clone(), tx.clone());
+    let mut app = App::new(client, tx, images, filter_tx, bridge_check);
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
     sync::stop_sync(&sync).await;
@@ -87,7 +88,7 @@ pub async fn run(session: Session, opts: Options) -> Result<()> {
 /// Feed the room list (non-left rooms, newest activity first) to the app.
 /// The room list's filter: rooms we're in, not spaces themselves (except
 /// invites to them, to accept), and when a space is picked, only its rooms.
-fn room_filter(only: Option<Vec<OwnedRoomId>>) -> Box<dyn filters::Filter + Send + Sync> {
+fn room_filter(only: Option<app::RoomSet>) -> Box<dyn filters::Filter + Send + Sync> {
     let mut all: Vec<Box<dyn filters::Filter + Send + Sync>> = vec![
         Box::new(filters::new_filter_non_left()),
         Box::new(filters::new_filter_deduplicate_versions()),
@@ -98,8 +99,12 @@ fn room_filter(only: Option<Vec<OwnedRoomId>>) -> Box<dyn filters::Filter + Send
             Box::new(filters::new_filter_invite()),
         ])),
     ];
-    if let Some(ids) = only {
-        all.push(Box::new(filters::new_filter_identifiers(ids)));
+    match only {
+        Some(app::RoomSet::Only(ids)) => all.push(Box::new(filters::new_filter_identifiers(ids))),
+        Some(app::RoomSet::Except(ids)) => all.push(Box::new(filters::new_filter_not(Box::new(
+            filters::new_filter_identifiers(ids),
+        )))),
+        None => {}
     }
     Box::new(filters::new_filter_all(all))
 }
@@ -133,7 +138,7 @@ fn spawn_spaces(client: matrix_sdk::Client, tx: UnboundedSender<Msg>) {
 fn spawn_room_list(
     rls: Arc<RoomListService>,
     tx: UnboundedSender<Msg>,
-    mut filter_rx: UnboundedReceiver<Option<Vec<OwnedRoomId>>>,
+    mut filter_rx: UnboundedReceiver<Option<app::RoomSet>>,
 ) {
     tokio::spawn(async move {
         let all = match rls.all_rooms().await {

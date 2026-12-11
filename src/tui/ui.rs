@@ -255,16 +255,13 @@ fn draw_vertical_rule(f: &mut Frame, area: Rect) {
 
 fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
     let width = area.width as usize;
-    // When limited to a space, its name goes on top.
-    let area = match app.space_name() {
-        Some(name) => {
-            let title = truncate(&format!(" ◆ {name}"), width);
+    // When limited to a space or network, its name goes on top.
+    let area = match app.filter_title() {
+        Some((name, color)) => {
+            let title = truncate(&format!(" {name}"), width);
             f.render_widget(
-                Paragraph::new(Line::styled(
-                    title,
-                    Style::new().fg(Color::LightCyan).bold(),
-                ))
-                .style(Style::new().bg(theme::LIST_BG)),
+                Paragraph::new(Line::styled(title, Style::new().fg(color).bold()))
+                    .style(Style::new().bg(theme::LIST_BG)),
                 Rect { height: 1, ..area },
             );
             Rect {
@@ -312,9 +309,15 @@ fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
         } else {
             format!(" {count} ")
         };
-        let name_w = width.saturating_sub(2 + count.width() + 1);
+        // A coloured dot for bridged rooms, in their network's colour.
+        let net = app.networks.get(room.room_id());
+        let dot = match net {
+            Some(n) => Span::styled("● ", Style::new().fg(n.color())),
+            None => Span::raw("  "),
+        };
+        let name_w = width.saturating_sub(4 + count.width() + 1);
         let name = truncate(&room_name(room), name_w);
-        let pad = width.saturating_sub(2 + name.width() + count.width());
+        let pad = width.saturating_sub(4 + name.width() + count.width());
 
         let unread_any = unread > 0 || room.is_marked_unread();
         let name_style = if invited {
@@ -331,7 +334,7 @@ fn draw_room_list(f: &mut Frame, app: &App, area: Rect) {
         };
         let mut line = Line::from(vec![
             Span::styled(digit, theme::faint()),
-            Span::raw(" "),
+            dot,
             Span::styled(name, name_style),
             Span::raw(" ".repeat(pad)),
             Span::styled(count, count_style),
@@ -372,6 +375,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
     if encrypted {
         spans.push(Span::styled("  🔒", Style::new().fg(Color::LightGreen)));
+    }
+    if let Some(n) = app.networks.get(room.room_id()) {
+        spans.push(Span::styled(
+            format!("  ● via {}", n.name),
+            Style::new().fg(n.color()),
+        ));
     }
     if let Some(topic) = room.topic() {
         let used: usize = spans.iter().map(|s| s.width()).sum();
@@ -955,7 +964,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("C-x b", "switch room: type to filter, Enter to go"),
             ("M-p / M-n", "previous / next room in the list"),
             ("M-1 … M-0", "rooms 1 to 10"),
-            ("C-x s", "spaces: show only one space's rooms"),
+            ("C-x s", "show only a space's rooms, or one network's"),
             ("C-x k", "leave this room (asks first)"),
             ("click", "a room in the list opens it"),
         ],
