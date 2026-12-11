@@ -95,14 +95,14 @@ fn draw_rule(f: &mut Frame, app: &App, area: Rect) {
         (format!("{hint} (C-g cancels)"), Style::new().yellow())
     } else if app.selecting() {
         (
-            "message: r reply, e edit, d delete, + 👍, a react, i info, s save, o open, Esc done".to_owned(),
+            "message: r reply, t thread, e edit, d delete, + 👍, a react, i info, s save, o open, Esc".to_owned(),
             Style::new().yellow(),
         )
     } else {
         let typing = app
             .selected
             .as_ref()
-            .and_then(|id| app.views.get(id))
+            .and(app.view())
             .map(|v| v.typing.clone())
             .unwrap_or_default();
         match typing.len() {
@@ -211,6 +211,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .unwrap_or_else(|| room.room_id().to_string());
     let encrypted = room.encryption_state().is_encrypted();
     let mut spans = vec![Span::styled(name, Style::new().bold())];
+    if app.thread.is_some() {
+        spans.push(Span::styled(
+            " › thread (C-g: back to the room)",
+            Style::new().cyan(),
+        ));
+    }
     if encrypted {
         spans.push(Span::styled("  encrypted", Style::new().green()));
     }
@@ -268,7 +274,8 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width as usize;
     let height = area.height as usize;
     let me = app.own_user.clone();
-    let Some(view) = app.selected.clone().and_then(|id| app.views.get_mut(&id)) else {
+    let key = app.view_key();
+    let Some(view) = key.and_then(|k| app.views.get_mut(&k)) else {
         let msg = if app.rooms.is_empty() {
             "No rooms yet. Join one with /join #room:server"
         } else {
@@ -304,6 +311,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let mut sel_rows = None;
     let sel = view.selected.clone();
     let images = &mut app.images;
+    let in_thread = app.thread.is_some();
     // Image previews: (bottom-up index of the image's top row, its item).
     let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
     // Adds item `idx` to `rows`; returns its row range if it's the selection.
@@ -312,7 +320,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
             let item = &items[idx];
             let prev = idx.checked_sub(1).map(|p| &*items[p]);
             let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
-            let (lines, image_at) = item_lines(item, prev, width, &me, selected, images);
+            let (lines, image_at) = item_lines(item, prev, width, &me, selected, in_thread, images);
             let start = rows.len();
             let n = lines.len();
             rows.extend(lines.into_iter().rev());
@@ -418,6 +426,7 @@ fn item_lines(
     width: usize,
     me: &UserId,
     selected: bool,
+    in_thread: bool,
     images: &mut Images,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let lines = match item.kind() {
@@ -442,7 +451,11 @@ fn item_lines(
             )]
         }
         TimelineItemKind::Event(ev) => {
-            let e = render::event(ev, me);
+            let mut e = render::event(ev, me);
+            if in_thread {
+                // We're looking at the thread itself.
+                e.thread = None;
+            }
             let grouped = e.reply_to.is_none()
                 && prev.and_then(|p| p.as_event()).is_some_and(|p| {
                     p.sender() == ev.sender()
@@ -647,6 +660,15 @@ fn event_lines(
         }
         lines.push(row(spans));
     }
+    if let Some((n, latest)) = &e.thread {
+        let mut text = format!("💬 {}", render::replies(*n));
+        if let Some((who, line)) = latest {
+            text.push_str(&format!(" · {who}: {line}"));
+        }
+        text.push_str("  (t opens)");
+        let text = truncate(&text, body_w);
+        lines.push(row(vec![Span::styled(text, Style::new().cyan())]));
+    }
     if !e.seen_by.is_empty() {
         const MAX: usize = 4;
         let mut names: Vec<String> = e
@@ -737,7 +759,8 @@ const HELP: &[(&str, &str)] = &[
         "M-↑ / M-↓",
         "select a message: then r reply, e edit, d delete,",
     ),
-    ("", "+ 👍, a react, i details, s save, o open"),
+    ("", "+ 👍, a react, i details, s save, o open,"),
+    ("", "t thread (open, or start one)"),
     ("M-1 … M-0", "rooms 1 to 10"),
     ("PageUp / PageDown, M-v / C-v", "scroll"),
     ("C-g, Esc", "stop replying/editing; back to newest"),

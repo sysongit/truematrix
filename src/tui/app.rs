@@ -15,7 +15,7 @@ use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListItem;
 use matrix_sdk_ui::sync_service;
-use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineItem};
+use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineFocus, TimelineItem};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -36,17 +36,20 @@ const PAGE_EVENTS: u16 = 40;
 /// How long a status message stays up.
 const STATUS_TTL: Duration = Duration::from_secs(6);
 
+/// A timeline on screen: a room, or a thread in it (by its root event).
+pub type ViewKey = (OwnedRoomId, Option<OwnedEventId>);
+
 pub enum Msg {
     Rooms(Vec<VectorDiff<RoomListItem>>),
     SyncState(sync_service::State),
     ListRunning(bool),
     TimelineReady {
-        room: OwnedRoomId,
+        key: ViewKey,
         timeline: Arc<Timeline>,
         items: Vector<Arc<TimelineItem>>,
     },
     TimelineDiffs {
-        room: OwnedRoomId,
+        key: ViewKey,
         diffs: Vec<VectorDiff<Arc<TimelineItem>>>,
     },
     Invite {
@@ -54,7 +57,7 @@ pub enum Msg {
         inviter: String,
     },
     Paginated {
-        room: OwnedRoomId,
+        key: ViewKey,
         result: Result<bool, String>,
     },
     Status(Level, String),
@@ -129,7 +132,9 @@ pub struct App {
     pub own_user: OwnedUserId,
     pub rooms: Vector<RoomListItem>,
     pub selected: Option<OwnedRoomId>,
-    pub views: HashMap<OwnedRoomId, RoomView>,
+    pub views: HashMap<ViewKey, RoomView>,
+    /// The thread open in the selected room, if any.
+    pub thread: Option<OwnedEventId>,
     pub composer: Composer,
     pub connection: Connection,
     list_running: bool,
@@ -160,6 +165,7 @@ impl App {
             rooms: Vector::new(),
             selected: None,
             views: HashMap::new(),
+            thread: None,
             composer: Composer::default(),
             connection: Connection::Connecting,
             list_running: false,
@@ -263,30 +269,30 @@ impl App {
                 }
             }
             Msg::TimelineReady {
-                room,
+                key,
                 timeline,
                 items,
             } => {
-                if let Some(v) = self.views.get_mut(&room) {
+                if let Some(v) = self.views.get_mut(&key) {
                     v.timeline = Some(timeline);
                     v.items = items;
                 }
             }
-            Msg::TimelineDiffs { room, diffs } => {
-                if let Some(v) = self.views.get_mut(&room) {
+            Msg::TimelineDiffs { key, diffs } => {
+                if let Some(v) = self.views.get_mut(&key) {
                     for diff in diffs {
                         diff.apply(&mut v.items);
                     }
                 }
             }
             Msg::Invite { room, inviter } => {
-                if let Some(v) = self.views.get_mut(&room) {
+                if let Some(v) = self.views.get_mut(&(room, None)) {
                     v.invite = Some(inviter);
                 }
             }
-            Msg::Paginated { room, result } => {
+            Msg::Paginated { key, result } => {
                 let mut failed = None;
-                if let Some(v) = self.views.get_mut(&room) {
+                if let Some(v) = self.views.get_mut(&key) {
                     v.paginating = false;
                     match result {
                         Ok(at_start) => v.at_start = at_start,
@@ -304,7 +310,7 @@ impl App {
             Msg::E2ee(m) => self.on_e2ee(m),
             Msg::StartVerification(req) => self.on_start_verification(req),
             Msg::Typing { room, names } => {
-                if let Some(v) = self.views.get_mut(&room) {
+                if let Some(v) = self.views.get_mut(&(room, None)) {
                     v.typing = names;
                 }
             }
@@ -329,22 +335,22 @@ impl App {
             self.select(id);
         }
         // An invite we accepted (here or elsewhere): reopen as a real timeline.
-        let stale: Vec<OwnedRoomId> = self
+        let stale: Vec<ViewKey> = self
             .views
             .iter()
-            .filter(|(id, v)| {
+            .filter(|((id, _), v)| {
                 v.invite.is_some()
                     && self
                         .client
                         .get_room(id)
                         .is_some_and(|r| r.state() == RoomState::Joined)
             })
-            .map(|(id, _)| id.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for id in stale {
-            self.views.remove(&id);
-            if self.selected.as_ref() == Some(&id) {
-                self.open_view(id);
+        for key in stale {
+            self.views.remove(&key);
+            if self.view_key().as_ref() == Some(&key) {
+                self.open_view(key);
             }
         }
     }
@@ -353,16 +359,55 @@ impl App {
         if self.selected.as_ref() != Some(&id) {
             self.left_room_view();
             self.compose = Compose::New;
+            self.thread = None;
         }
-        self.open_view(id.clone());
+        self.open_view((id.clone(), None));
         self.selected = Some(id);
+    }
+
+    /// The timeline on screen.
+    pub fn view_key(&self) -> Option<ViewKey> {
+        Some((self.selected.clone()?, self.thread.clone()))
+    }
+
+    pub fn view(&self) -> Option<&RoomView> {
+        self.views.get(&self.view_key()?)
+    }
+
+    pub fn view_mut(&mut self) -> Option<&mut RoomView> {
+        let key = self.view_key()?;
+        self.views.get_mut(&key)
+    }
+
+    /// Show the thread starting at `root` in the selected room.
+    pub fn open_thread(&mut self, root: OwnedEventId) {
+        let Some(room) = self.selected.clone() else {
+            return;
+        };
+        if let Some(v) = self.view_mut() {
+            v.selected = None;
+        }
+        self.compose = Compose::New;
+        self.thread = Some(root.clone());
+        self.open_view((room, Some(root)));
+    }
+
+    /// Back from a thread to its room. Returns whether a thread was open.
+    pub fn close_thread(&mut self) -> bool {
+        if self.thread.is_none() {
+            return false;
+        }
+        self.left_room_view();
+        self.compose = Compose::New;
+        self.thread = None;
+        true
     }
 
     /// Leaving a room's view: everything in it counts as seen now, so the
     /// "new" marker moves (it stays put while we look, as a landmark).
     fn left_room_view(&mut self) {
         self.typing_notice_off();
-        let Some(v) = self.selected.as_ref().and_then(|id| self.views.get_mut(id)) else {
+        let Some(v) = self.view_mut() else {
             return;
         };
         v.selected = None;
@@ -388,16 +433,45 @@ impl App {
         }
     }
 
-    fn open_view(&mut self, id: OwnedRoomId) {
-        if self.views.contains_key(&id) {
+    fn open_view(&mut self, key: ViewKey) {
+        if self.views.contains_key(&key) {
             return;
         }
-        let Some(room) = self.client.get_room(&id) else {
+        let Some(room) = self.client.get_room(&key.0) else {
             return;
         };
         let tx = self.tx.clone();
-        let rid = id.clone();
+        let rid = key.0.clone();
+        let vkey = key.clone();
         let task = tokio::spawn(async move {
+            if let (_, Some(root)) = &vkey {
+                let focus = TimelineFocus::Thread {
+                    thread_id: root.clone(),
+                };
+                let timeline = match room.timeline_builder().with_focus(focus).build().await {
+                    Ok(t) => Arc::new(t),
+                    Err(e) => {
+                        let _ = tx.send(Msg::Status(Level::Error, format!("opening thread: {e}")));
+                        return;
+                    }
+                };
+                let (items, mut stream) = timeline.subscribe().await;
+                let _ = tx.send(Msg::TimelineReady {
+                    key: vkey.clone(),
+                    timeline,
+                    items,
+                });
+                while let Some(diffs) = stream.next().await {
+                    let msg = Msg::TimelineDiffs {
+                        key: vkey.clone(),
+                        diffs,
+                    };
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+                return;
+            }
             if room.state() == RoomState::Invited {
                 let inviter = match room.invite_details().await {
                     Ok(d) => match d.inviter {
@@ -412,7 +486,11 @@ impl App {
                 let _ = tx.send(Msg::Invite { room: rid, inviter });
                 return;
             }
-            let timeline = match room.timeline().await {
+            // Thread replies are shown in their thread, not here.
+            let focus = TimelineFocus::Live {
+                hide_threaded_events: true,
+            };
+            let timeline = match room.timeline_builder().with_focus(focus).build().await {
                 Ok(t) => Arc::new(t),
                 Err(e) => {
                     let _ = tx.send(Msg::Status(Level::Error, format!("opening room: {e}")));
@@ -421,7 +499,7 @@ impl App {
             };
             let (items, mut stream) = timeline.subscribe().await;
             let _ = tx.send(Msg::TimelineReady {
-                room: rid.clone(),
+                key: vkey.clone(),
                 timeline,
                 items,
             });
@@ -429,7 +507,7 @@ impl App {
             loop {
                 let msg = tokio::select! {
                     diffs = stream.next() => match diffs {
-                        Some(diffs) => Msg::TimelineDiffs { room: rid.clone(), diffs },
+                        Some(diffs) => Msg::TimelineDiffs { key: vkey.clone(), diffs },
                         None => break,
                     },
                     users = typing.recv() => match users {
@@ -457,7 +535,7 @@ impl App {
             }
         });
         self.views.insert(
-            id,
+            key,
             RoomView {
                 timeline: None,
                 items: Vector::new(),
@@ -499,7 +577,7 @@ impl App {
     }
 
     fn selected_view_mut(&mut self) -> Option<&mut RoomView> {
-        self.views.get_mut(self.selected.as_ref()?)
+        self.view_mut()
     }
 
     /// Work that depends on what the last draw showed: load older messages
@@ -508,10 +586,10 @@ impl App {
         self.images.spawn_loads(&self.client, &self.tx);
         let focused = self.focused;
         let tx = self.tx.clone();
-        let Some(id) = self.selected.clone() else {
+        let Some(key) = self.view_key() else {
             return;
         };
-        let Some(v) = self.views.get_mut(&id) else {
+        let Some(v) = self.views.get_mut(&key) else {
             return;
         };
         let Some(timeline) = v.timeline.clone() else {
@@ -523,13 +601,13 @@ impl App {
             v.retry_pagination_at = None;
             let tl = timeline.clone();
             let tx = tx.clone();
-            let room = id.clone();
+            let key = key.clone();
             tokio::spawn(async move {
                 let result = tl
                     .paginate_backwards(PAGE_EVENTS)
                     .await
                     .map_err(|e| e.to_string());
-                let _ = tx.send(Msg::Paginated { room, result });
+                let _ = tx.send(Msg::Paginated { key, result });
             });
         }
         if focused && v.scroll == 0 {
@@ -689,6 +767,10 @@ impl App {
     /// to the newest messages.
     fn cancel(&mut self) {
         if self.cancel_compose() {
+            return;
+        }
+        // In a thread at its newest messages: back to the room.
+        if self.view().is_some_and(|v| v.scroll == 0) && self.close_thread() {
             return;
         }
         self.status = None;

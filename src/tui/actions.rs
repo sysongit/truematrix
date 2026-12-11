@@ -86,12 +86,12 @@ fn text(body: &str) -> RoomMessageEventContentWithoutRelation {
 
 impl App {
     fn timeline(&self) -> Option<Arc<Timeline>> {
-        self.views.get(self.selected.as_ref()?)?.timeline.clone()
+        self.view()?.timeline.clone()
     }
 
     /// The selected message, if any.
     pub fn selected_event(&self) -> Option<EventTimelineItem> {
-        let v = self.views.get(self.selected.as_ref()?)?;
+        let v = self.view()?;
         let uid = v.selected.as_ref()?;
         v.items
             .iter()
@@ -102,7 +102,7 @@ impl App {
     /// Move the message selection; `up` toward older. Starting a selection
     /// picks the newest message.
     pub fn move_selection(&mut self, up: bool) {
-        let Some(v) = self.selected.as_ref().and_then(|id| self.views.get_mut(id)) else {
+        let Some(v) = self.view_mut() else {
             return;
         };
         let events: Vec<String> = v
@@ -134,12 +134,12 @@ impl App {
     pub fn selecting(&self) -> bool {
         self.selected
             .as_ref()
-            .and_then(|id| self.views.get(id))
+            .and(self.view())
             .is_some_and(|v| v.selected.is_some())
     }
 
     fn clear_selection(&mut self) {
-        if let Some(v) = self.selected.as_ref().and_then(|id| self.views.get_mut(id)) {
+        if let Some(v) = self.view_mut() {
             v.selected = None;
         }
     }
@@ -170,6 +170,7 @@ impl App {
             }
             KeyCode::Char('i') => self.show_details(),
             KeyCode::Char('s') => self.save_attachment(),
+            KeyCode::Char('t') => self.thread_selected(),
             KeyCode::Char('o') => self.open_attachment(),
             _ => {
                 self.clear_selection();
@@ -273,6 +274,26 @@ impl App {
                     self.error(format!("{e:#}"));
                 }
             }
+        }
+    }
+
+    /// `t`: open the selected message's thread, or start one from it.
+    fn thread_selected(&mut self) {
+        if self.thread.is_some() {
+            self.error("Already in a thread (C-g goes back to the room)");
+            return;
+        }
+        let Some(ev) = self.selected_event() else {
+            return;
+        };
+        let root = ev
+            .content()
+            .as_msglike()
+            .and_then(|m| m.thread_root.clone())
+            .or_else(|| ev.event_id().map(ToOwned::to_owned));
+        match root {
+            Some(root) => self.open_thread(root),
+            None => self.error("This message isn't sent yet"),
         }
     }
 

@@ -58,6 +58,8 @@ pub struct Event {
     pub reactions: Vec<(String, usize, bool)>,
     /// Who has read up to here (other than us and the sender).
     pub seen_by: Vec<OwnedUserId>,
+    /// If a thread starts here: its reply count and latest (sender, line).
+    pub thread: Option<(u32, Option<(String, String)>)>,
 }
 
 /// `me`: the logged-in user (for "you reacted", and not listing ourselves).
@@ -89,6 +91,21 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         .iter()
         .map(|(key, senders)| (sanitize::line(key), senders.len(), senders.contains_key(me)))
         .collect();
+    let thread = ev
+        .content()
+        .as_msglike()
+        .and_then(|m| m.thread_summary.as_ref())
+        .map(|t| {
+            let latest = match &t.latest_event {
+                TimelineDetails::Ready(e) => {
+                    let who = profile_name(&e.sender_profile, &e.sender);
+                    let (_, body, _) = content(&e.content, &who);
+                    Some((who, body.lines().next().unwrap_or("").to_owned()))
+                }
+                _ => None,
+            };
+            (t.num_replies, latest)
+        });
     let seen_by = ev
         .read_receipts()
         .keys()
@@ -107,6 +124,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         reply_to,
         reactions,
         seen_by,
+        thread,
     }
 }
 
@@ -298,6 +316,15 @@ fn state_change(sender: &str, c: &AnyOtherStateEventContentChange) -> String {
     }
 }
 
+/// "1 reply", "3 replies".
+pub fn replies(n: u32) -> String {
+    if n == 1 {
+        "1 reply".into()
+    } else {
+        format!("{n} replies")
+    }
+}
+
 /// One line for `tail`: `2026-01-02 13:37 <sender> body`.
 pub fn plain_line(ev: &Event) -> String {
     let time = ev
@@ -325,6 +352,9 @@ pub fn plain_line(ev: &Event) -> String {
             .map(|(k, n, _)| format!("{k} {n}"))
             .collect();
         out.push_str(&format!(" [{}]", r.join(", ")));
+    }
+    if let Some((n, _)) = ev.thread {
+        out.push_str(&format!(" [thread: {}]", replies(n)));
     }
     if let Some(w) = ev.warning {
         let mark = if w.serious { "!" } else { "?" };
