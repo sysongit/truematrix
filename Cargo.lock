@@ -4890,6 +4890,7 @@ dependencies = [
  "futures-util",
  "jiff 0.2.46",
  "matrix-sdk",
+ "matrix-sdk-crypto",
  "matrix-sdk-store-encryption",
  "matrix-sdk-ui",
  "mimalloc",

@@ -67,7 +67,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .map(|r| Line::raw(r.clone()))
         .collect();
     f.render_widget(Paragraph::new(lines), composer);
-    if app.switcher.is_none() && !app.show_help {
+    if app.switcher.is_none() && !app.show_help && app.modal.is_none() {
         f.set_cursor_position(Position::new(
             composer.x + cursor.1 as u16,
             composer.y + (cursor.0 - first) as u16,
@@ -78,6 +78,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.switcher.is_some() {
         draw_switcher(f, app, right);
     }
+    super::modal::draw(f, app, area);
     if app.show_help {
         draw_help(f, area);
     }
@@ -201,6 +202,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Level::Error => Style::new().red().bold(),
         };
         spans.push(Span::styled(text.clone(), style));
+    } else if let Some(w) = app.e2ee.as_ref().and_then(|s| s.warning()) {
+        spans.push(Span::styled(w, Style::new().yellow().bold()));
     } else {
         spans.push(Span::styled(
             "C-x b: rooms  F1: help  C-x C-c: quit",
@@ -408,6 +411,15 @@ fn event_lines(e: &render::Event, grouped: bool, width: usize) -> Vec<Line<'stat
         _ => body_style,
     };
     let mut suffix = Vec::new();
+    if let Some(w) = e.warning {
+        let style = if w.serious {
+            Style::new().red()
+        } else {
+            Style::new().dark_gray()
+        };
+        let mark = if w.serious { "!" } else { "?" };
+        suffix.push(Span::styled(format!(" [{mark} {}]", w.text), style));
+    }
     if e.edited {
         suffix.push(Span::styled(" (edited)", Style::new().dark_gray()));
     }
@@ -427,7 +439,12 @@ fn event_lines(e: &render::Event, grouped: bool, width: usize) -> Vec<Line<'stat
     let label = truncate(&label, sw);
     let label = format!("{}{}", " ".repeat(sw.saturating_sub(label.width())), label);
     let n = wrapped.len();
-    let mut lines = Vec::with_capacity(n);
+    // Markers go after the text, or on a row of their own if they don't fit.
+    let suffix_w: usize = suffix.iter().map(|s| s.width()).sum();
+    let suffix_fits = wrapped
+        .last()
+        .is_some_and(|r| r.width() + suffix_w <= body_w);
+    let mut lines = Vec::with_capacity(n + 1);
     for (i, row) in wrapped.into_iter().enumerate() {
         let mut spans = if i == 0 {
             vec![
@@ -439,9 +456,17 @@ fn event_lines(e: &render::Event, grouped: bool, width: usize) -> Vec<Line<'stat
         };
         spans.push(Span::styled(" │ ", Style::new().dark_gray()));
         spans.push(Span::styled(row, body_style));
-        if i == n - 1 {
+        if i == n - 1 && suffix_fits {
             spans.extend(suffix.iter().cloned());
         }
+        lines.push(Line::from(spans));
+    }
+    if !suffix_fits && !suffix.is_empty() {
+        let mut spans = vec![
+            Span::raw(" ".repeat(6 + sw)),
+            Span::styled(" │", Style::new().dark_gray()),
+        ];
+        spans.extend(suffix);
         lines.push(Line::from(spans));
     }
     lines
@@ -523,12 +548,14 @@ const HELP: &[(&str, &str)] = &[
     ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),
     ("C-/ (C-_)", "undo"),
     ("↑ / ↓ (C-p / C-n)", "lines, then sent-message history"),
+    ("C-x e", "encryption: set up, recovery key, verify"),
     ("C-l", "redraw"),
     ("C-x C-c", "quit"),
     ("", ""),
     ("/me <text>", "action"),
     ("/join [#room:server]", "join a room, or accept the invite"),
     ("/leave", "leave the room, or decline the invite"),
+    ("/verify", "verify this device with another of yours"),
     ("//text", "send text starting with /"),
     ("", "messages are markdown"),
 ];

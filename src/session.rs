@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use matrix_sdk::authentication::AuthSession;
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, ClientBuilder, SessionChange};
 use tokio::sync::broadcast::error::RecvError;
@@ -23,6 +24,14 @@ pub fn client_builder(account: &Account, passphrase: &str) -> ClientBuilder {
     Client::builder()
         .sqlite_store(account.store_dir(), Some(passphrase))
         .handle_refresh_tokens()
+        .with_encryption_settings(EncryptionSettings {
+            // Set up explicitly (`encryption setup`), with the user's consent.
+            auto_enable_cross_signing: false,
+            // Fetch keys from the backup for messages we can't decrypt.
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+            // A backup is only useful with a recovery key; `setup` makes both.
+            auto_enable_backups: false,
+        })
 }
 
 impl Session {

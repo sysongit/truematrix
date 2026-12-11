@@ -2,6 +2,7 @@
 
 mod app;
 mod composer;
+mod modal;
 mod ui;
 mod wrap;
 
@@ -28,9 +29,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use crate::e2ee;
 use crate::session::Session;
 use crate::sync;
 use app::{App, Level, Msg};
+use modal::E2eeMsg;
 
 pub async fn run(session: Session) -> Result<()> {
     let client = session.client.clone();
@@ -47,6 +50,7 @@ pub async fn run(session: Session) -> Result<()> {
     spawn_room_list(sync.room_list_service(), tx.clone());
     spawn_sync_watch(sync.clone(), tx.clone());
     spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
+    spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
     sync.start().await;
 
     let mut term = Term::enter().context("setting up the terminal")?;
@@ -124,6 +128,46 @@ fn spawn_key_check(rls: Arc<RoomListService>, client: Client, tx: UnboundedSende
         }
         if let Err(e) = sync::ensure_keys_uploaded(&client).await {
             let _ = tx.send(Msg::Status(Level::Error, format!("{e:#}")));
+        }
+    });
+}
+
+/// Keep the encryption status current, and surface verification requests.
+fn spawn_e2ee_watch(rls: Arc<RoomListService>, client: Client, tx: UnboundedSender<Msg>) {
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    e2ee::watch_incoming_requests(&client, req_tx);
+    let tx2 = tx.clone();
+    tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            if tx2.send(Msg::E2ee(E2eeMsg::IncomingRequest(req))).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut state = rls.state();
+        while let Some(s) = state.next().await {
+            if s == room_list_service::State::Running {
+                break;
+            }
+        }
+        let enc = client.encryption();
+        let mut verification = enc.verification_state();
+        let mut recovery = enc.recovery().state_stream();
+        loop {
+            match e2ee::status(&client).await {
+                Ok(s) => {
+                    if tx.send(Msg::E2ee(E2eeMsg::Status(s))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => tracing::warn!("encryption status: {e:#}"),
+            }
+            tokio::select! {
+                _ = verification.next() => {}
+                _ = recovery.next() => {}
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+            }
         }
     });
 }

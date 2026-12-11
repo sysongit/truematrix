@@ -4,8 +4,8 @@ A terminal Matrix client: one static Linux executable, a full-screen TUI,
 end-to-end encryption.
 
 Status: early development. Login, encrypted messaging, the room list and
-timeline work; verification, key backup, replies, reactions, threads and
-media are next.
+timeline, device verification, recovery key and key backup work; replies,
+reactions, threads and media are next.
 
 ## Usage
 
@@ -25,10 +25,12 @@ In the interface (F1 shows this too):
 | C-a C-e C-b C-f M-b M-f | move |
 | C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |
 | ↑ ↓ | lines, then history of sent messages |
+| C-x e | encryption: set up, recovery key, verify this device |
 | C-x C-c | quit |
 
 Messages are markdown. Commands: `/me`, `/join [#room:server]` (also accepts
-an invite), `/leave` (also declines one), `//text` to send a leading slash.
+an invite), `/leave` (also declines one), `/verify`, `/encryption`, `//text`
+to send a leading slash.
 Logs go to `truematrix.log` in the data directory.
 
 Command-line tools, for scripting and debugging:
@@ -38,10 +40,28 @@ truematrix rooms
 truematrix join '#room:example.org'
 truematrix send 'Room name' 'Hello **world**'    # markdown
 truematrix tail '#room:example.org' -n 50        # history, then follow (Ctrl-C)
+truematrix encryption               # status
+truematrix encryption setup         # first device: identity + recovery key
+truematrix encryption recover       # new device: verify with the recovery key
+truematrix verify [--wait]          # verify with another device (emoji)
 truematrix whoami
 truematrix logout                   # removes the device and all local data
 truematrix server-info example.org  # what a server supports
 ```
+
+### Encryption
+
+The first time you use an account that never had end-to-end encryption set
+up, set it up (`C-x e`, then `s`): you get a **recovery key** to store in a
+password manager. On every new device, either enter the recovery key or
+verify the device with one you already have (emoji comparison, started from
+either device). Either way the new device becomes trusted by others and
+reads your history from the server-side key backup.
+
+Message markers: `[! …]` means the sender's device or identity can't be
+trusted (possible impersonation); `[? authenticity can't be guaranteed]`
+means the key came from the backup, so the sender can't be proven, which is
+normal for history restored on a new device.
 
 A passphrase is asked at every start: it encrypts the login session and all
 local data (`$XDG_DATA_HOME/truematrix`, or `--data-dir`). Forgetting it means

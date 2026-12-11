@@ -4,6 +4,7 @@
 
 mod account;
 mod commands;
+mod e2ee;
 mod login;
 mod render;
 mod sanitize;
@@ -63,6 +64,17 @@ enum Command {
     },
     /// Show the logged-in account.
     Whoami,
+    /// Encryption status and setup (cross-signing, recovery key, key backup).
+    Encryption {
+        #[command(subcommand)]
+        action: Option<EncryptionAction>,
+    },
+    /// Verify this device with another of your devices (emoji comparison).
+    Verify {
+        /// Wait for a request from another device instead of sending one.
+        #[arg(long)]
+        wait: bool,
+    },
     /// List rooms.
     Rooms,
     /// Send a message (markdown) to a room.
@@ -82,10 +94,33 @@ enum Command {
     },
 }
 
-/// Default log filter. The SDK logs every non-2xx response at ERROR level,
-/// including expected ones (e.g. 404 when secret storage isn't set up yet);
-/// real failures reach us as errors anyway. `RUST_LOG` overrides this.
-const DEFAULT_LOG_FILTER: &str = "warn,matrix_sdk::http_client=off";
+#[derive(Subcommand)]
+pub enum EncryptionAction {
+    /// Show the encryption state of the account and this device (default).
+    Status,
+    /// First-time setup: create the encryption identity and a recovery key.
+    Setup,
+    /// Verify this device and restore message history with the recovery key.
+    Recover,
+    /// Create a new recovery key (the old one stops working).
+    NewRecoveryKey,
+    /// Last resort: start over with a new identity. Old encrypted messages
+    /// you can't otherwise decrypt are lost, and others see a changed identity.
+    Reset {
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Default log filter. `RUST_LOG` overrides this. Silenced, because they're
+/// expected and shown to the user in a better way anyway:
+/// - every non-2xx response (e.g. 404 while secret storage isn't set up);
+/// - undecryptable messages (the timeline says why);
+/// - rooms whose version we haven't learned yet, latest-event bookkeeping.
+const DEFAULT_LOG_FILTER: &str = "warn,matrix_sdk::http_client=off,\
+    matrix_sdk_crypto::machine=error,matrix_sdk::event_cache=error,\
+    matrix_sdk_base::room::room_info=error,matrix_sdk::latest_events=off";
 
 fn log_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -170,6 +205,8 @@ async fn run(cli: Cli) -> Result<()> {
             match command {
                 Command::Logout => commands::logout(session).await,
                 Command::Whoami => commands::whoami(&session).await,
+                Command::Encryption { action } => commands::encryption(&session, action).await,
+                Command::Verify { wait } => commands::verify(&session, wait).await,
                 Command::Rooms => commands::rooms(&session).await,
                 Command::Join { room } => commands::join(&session, &room).await,
                 Command::Send { room, message } => commands::send(&session, &room, &message).await,

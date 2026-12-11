@@ -9,6 +9,12 @@ use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{OwnedRoomAliasId, OwnedRoomId, OwnedRoomOrAliasId};
 use matrix_sdk_ui::timeline::RoomExt;
 
+use std::time::Duration;
+
+use matrix_sdk::encryption::recovery::RecoveryState;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::e2ee;
 use crate::session::Session;
 use crate::sync::{start_sync, stop_sync};
 use crate::{render, sanitize};
@@ -192,4 +198,241 @@ pub async fn tail(session: &Session, room: &str, history: u16) -> Result<()> {
     }
     stop_sync(&sync).await;
     Ok(())
+}
+
+/// Answer the server's identity-change confirmations from the terminal.
+fn terminal_auth() -> UnboundedSender<e2ee::AuthRequest> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            match req {
+                e2ee::AuthRequest::Password(answer) => {
+                    let pw = tokio::task::spawn_blocking(|| {
+                        if let Ok(p) = std::env::var(crate::login::PASSWORD_ENV) {
+                            return Some(p);
+                        }
+                        rpassword::prompt_password("Account password (to confirm): ").ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let _ = answer.send(pw);
+                }
+                e2ee::AuthRequest::Approve(url) => {
+                    eprintln!("Approve this change in your browser (waiting up to 2 minutes):");
+                    eprintln!("  {url}");
+                }
+            }
+        }
+    });
+    tx
+}
+
+fn print_recovery_key(key: &str) {
+    println!();
+    println!("Your recovery key:");
+    println!();
+    println!("    {key}");
+    println!();
+    println!("Store it somewhere safe (a password manager). It's the only way to read");
+    println!("your encrypted history on a new device when no other device is around.");
+}
+
+pub async fn encryption(session: &Session, action: Option<crate::EncryptionAction>) -> Result<()> {
+    use crate::EncryptionAction as A;
+    let sync = start_sync(session).await?;
+    let client = &session.client;
+    let res = async {
+        match action.unwrap_or(A::Status) {
+            A::Status => {
+                let st = e2ee::status(client).await?;
+                println!(
+                    "identity:       {}",
+                    if st.identity { "set up" } else { "not set up" }
+                );
+                println!(
+                    "this device:    {}",
+                    if st.device_verified {
+                        "verified"
+                    } else {
+                        "NOT verified"
+                    }
+                );
+                println!("recovery:       {}", e2ee::recovery_label(st.recovery));
+                println!("key backup:     {}", e2ee::backup_label(st.backup));
+                println!(
+                    "other devices:  {}",
+                    if st.other_devices {
+                        "yes (can verify with them)"
+                    } else {
+                        "none"
+                    }
+                );
+                if let Some(w) = st.warning() {
+                    println!();
+                    let hint = match (st.identity, st.device_verified) {
+                        (false, _) => "run `truematrix encryption setup`",
+                        (true, false) => {
+                            "run `truematrix encryption recover` or `truematrix verify`"
+                        }
+                        _ => "run `truematrix encryption new-recovery-key`",
+                    };
+                    println!("{}: {hint}", w.trim_end_matches(" (C-x e)"));
+                }
+            }
+            A::Setup => {
+                let key = e2ee::setup(client, &terminal_auth()).await?;
+                eprintln!("Encryption is set up; this device is verified.");
+                print_recovery_key(&key);
+            }
+            A::Recover => {
+                let key = match std::env::var("TRUEMATRIX_INSECURE_RECOVERY_KEY") {
+                    Ok(k) => k,
+                    Err(_) => rpassword::prompt_password("Recovery key: ")?,
+                };
+                e2ee::recover(client, &key).await?;
+                eprintln!(
+                    "This device is now verified; old messages will be decrypted from the backup."
+                );
+            }
+            A::NewRecoveryKey => {
+                let st = e2ee::status(client).await?;
+                if !st.device_verified {
+                    bail!("verify this device first (`encryption recover` or `verify`)");
+                }
+                let key = e2ee::enable_recovery(client).await?;
+                print_recovery_key(&key);
+            }
+            A::Reset { yes } => {
+                if !yes {
+                    eprintln!(
+                        "This creates a new encryption identity. Your contacts will see it\n\
+                         changed, other devices must be verified again, and messages you\n\
+                         can't already read are lost for good."
+                    );
+                    let answer = tokio::task::spawn_blocking(|| {
+                        rpassword::prompt_password("Type \"reset\" to continue: ")
+                    })
+                    .await??;
+                    if answer.trim() != "reset" {
+                        bail!("cancelled");
+                    }
+                }
+                let key = e2ee::reset(client, &terminal_auth()).await?;
+                eprintln!("New identity created; this device is verified.");
+                print_recovery_key(&key);
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    stop_sync(&sync).await;
+    res
+}
+
+/// Read one line from the terminal without blocking the runtime.
+async fn read_line(prompt: &str) -> String {
+    eprint!("{prompt}");
+    tokio::task::spawn_blocking(|| {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+        s.trim().to_lowercase()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn verify(session: &Session, wait: bool) -> Result<()> {
+    let sync = start_sync(session).await?;
+    let client = &session.client;
+    let res = async {
+        let (req, incoming) = if wait {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e2ee::watch_incoming_requests(client, tx);
+            eprintln!("Waiting for a verification request (Ctrl-C to stop)…");
+            let req = tokio::select! {
+                r = rx.recv() => r.context("stopped")?,
+                _ = tokio::signal::ctrl_c() => bail!("stopped"),
+            };
+            (req, true)
+        } else {
+            (e2ee::request_self_verification(client).await?, false)
+        };
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (act_tx, act_rx) = tokio::sync::mpsc::unbounded_channel();
+        let driver = tokio::spawn(e2ee::run_verification(req, incoming, ev_tx, act_rx));
+        let mut ok = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                e2ee::VerifyEvent::Incoming { from } => {
+                    let a = read_line(&format!("{from} wants to verify. Accept? [y/N] ")).await;
+                    let _ = act_tx.send(if a == "y" {
+                        e2ee::VerifyAction::Accept
+                    } else {
+                        e2ee::VerifyAction::Decline
+                    });
+                }
+                e2ee::VerifyEvent::Waiting(text) => eprintln!("{text}"),
+                e2ee::VerifyEvent::Emojis(list) => {
+                    println!("\nCompare with the other device:\n");
+                    println!(
+                        "  {}",
+                        list.iter()
+                            .map(|(s, _)| format!("{s:<10}"))
+                            .collect::<String>()
+                    );
+                    println!(
+                        "  {}\n",
+                        list.iter()
+                            .map(|(_, d)| format!("{d:<10}"))
+                            .collect::<String>()
+                    );
+                    let a = read_line("Do they match? [y/N] ").await;
+                    let _ = act_tx.send(if a == "y" {
+                        e2ee::VerifyAction::Match
+                    } else {
+                        e2ee::VerifyAction::Mismatch
+                    });
+                }
+                e2ee::VerifyEvent::Done => {
+                    eprintln!("Verified.");
+                    ok = true;
+                }
+                e2ee::VerifyEvent::Cancelled(why) => eprintln!("Verification cancelled: {why}"),
+            }
+        }
+        let _ = driver.await;
+        if !ok {
+            bail!("not verified");
+        }
+        // After a self-verification the devices exchange secrets (signing
+        // and backup keys): stay online for that, and until we see this
+        // device signed.
+        eprintln!("Exchanging keys…");
+        let start = std::time::Instant::now();
+        loop {
+            let st = e2ee::status(client).await?;
+            let settled = st.device_verified && st.recovery != RecoveryState::Incomplete;
+            if (settled && start.elapsed() > Duration::from_secs(5))
+                || start.elapsed() > Duration::from_secs(30)
+            {
+                eprintln!(
+                    "This device: {}; recovery: {}.",
+                    if st.device_verified {
+                        "verified"
+                    } else {
+                        "NOT verified"
+                    },
+                    e2ee::recovery_label(st.recovery)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    stop_sync(&sync).await;
+    res
 }

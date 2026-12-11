@@ -5,9 +5,11 @@
 //! callers only ever handle safe strings.
 
 use jiff::Zoned;
+use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
 use matrix_sdk::ruma::OwnedUserId;
 use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk_crypto::types::events::UtdCause;
 use matrix_sdk_ui::timeline::{
     AnyOtherStateEventContentChange, EventSendState, EventTimelineItem, MembershipChange,
     MsgLikeKind, TimelineDetails, TimelineItemContent,
@@ -48,6 +50,8 @@ pub struct Event {
     pub body: String,
     pub edited: bool,
     pub state: SendState,
+    /// Set when we can't vouch for the device that sent this message.
+    pub warning: Option<Warning>,
 }
 
 pub fn event(ev: &EventTimelineItem) -> Event {
@@ -61,6 +65,9 @@ pub fn event(ev: &EventTimelineItem) -> Event {
         Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
     };
     let (kind, body, edited) = content(ev, &sender);
+    let warning = ev
+        .encryption_info()
+        .and_then(|i| trust_warning(&i.verification_state));
     Event {
         time,
         sender_id: ev.sender().to_owned(),
@@ -69,6 +76,65 @@ pub fn event(ev: &EventTimelineItem) -> Event {
         body,
         edited,
         state,
+        warning,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub text: &'static str,
+    /// Could be an impersonation, rather than just a weaker guarantee.
+    pub serious: bool,
+}
+
+/// Only the states that mean "this might not be who it claims to be".
+/// An identity we never verified is the normal trust-on-first-use case and
+/// isn't flagged.
+fn trust_warning(state: &VerificationState) -> Option<Warning> {
+    let (text, serious) = match state {
+        VerificationState::Verified => return None,
+        VerificationState::Unverified(level) => match level {
+            VerificationLevel::UnverifiedIdentity => return None,
+            VerificationLevel::VerificationViolation => {
+                ("sender's verified identity changed", true)
+            }
+            VerificationLevel::UnsignedDevice => {
+                ("sent from a device its owner didn't verify", true)
+            }
+            VerificationLevel::None(DeviceLinkProblem::MissingDevice) => {
+                ("sent from an unknown or deleted device", true)
+            }
+            // Keys restored from backup (or forwarded) don't prove who sent
+            // the message; the content is fine, authenticity is unknown.
+            VerificationLevel::None(DeviceLinkProblem::InsecureSource) => {
+                ("authenticity can't be guaranteed", false)
+            }
+            VerificationLevel::MismatchedSender => ("sender could not be authenticated", true),
+        },
+    };
+    Some(Warning { text, serious })
+}
+
+fn utd_reason(cause: Option<UtdCause>) -> &'static str {
+    match cause.unwrap_or_default() {
+        UtdCause::SentBeforeWeJoined => "encrypted: sent before you joined",
+        UtdCause::HistoricalMessageAndBackupIsDisabled => {
+            "encrypted: sent before this device existed; key backup isn't set up"
+        }
+        UtdCause::HistoricalMessageAndDeviceIsUnverified => {
+            "encrypted: sent before this device existed; verify this device to read it"
+        }
+        UtdCause::WithheldForUnverifiedOrInsecureDevice => {
+            "encrypted: the sender only shares keys with verified devices"
+        }
+        UtdCause::WithheldBySender => "encrypted: the sender withheld the key",
+        UtdCause::VerificationViolation => {
+            "encrypted: the sender's identity changed; not decrypted"
+        }
+        UtdCause::UnsignedDevice | UtdCause::UnknownDevice => {
+            "encrypted: sent from an unverified device; not decrypted"
+        }
+        _ => "encrypted: waiting for the decryption key",
     }
 }
 
@@ -108,11 +174,9 @@ fn content(ev: &EventTimelineItem, sender: &str) -> (Kind, String, bool) {
                 (kind, body, m.is_edited())
             }
             MsgLikeKind::Redacted => (Kind::Placeholder, "message deleted".into(), false),
-            MsgLikeKind::UnableToDecrypt(_) => (
-                Kind::Placeholder,
-                "encrypted: waiting for the decryption key".into(),
-                false,
-            ),
+            MsgLikeKind::UnableToDecrypt(m) => {
+                (Kind::Placeholder, utd_reason(m.utd_cause()).into(), false)
+            }
             MsgLikeKind::Sticker(s) => (Kind::Media, media("sticker", &s.content().body), false),
             MsgLikeKind::Poll(_) => (Kind::Placeholder, "poll (not supported yet)".into(), false),
             _ => (Kind::Placeholder, "unsupported message".into(), false),
@@ -213,6 +277,10 @@ pub fn plain_line(ev: &Event) -> String {
     };
     if ev.edited {
         out.push_str(" (edited)");
+    }
+    if let Some(w) = ev.warning {
+        let mark = if w.serious { "!" } else { "?" };
+        out.push_str(&format!(" [{mark} {}]", w.text));
     }
     match ev.state {
         SendState::Sent => {}

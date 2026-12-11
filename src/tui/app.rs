@@ -21,8 +21,12 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use matrix_sdk::encryption::verification::VerificationRequest;
+
 use super::composer::{Composer, Vertical};
+use super::modal::{E2eeMsg, Modal};
 use super::ui;
+use crate::e2ee;
 use crate::sanitize;
 
 /// How many events to ask for per back-pagination.
@@ -52,6 +56,9 @@ pub enum Msg {
         result: Result<bool, String>,
     },
     Status(Level, String),
+    E2ee(E2eeMsg),
+    /// Our own outgoing verification request is ready to be driven.
+    StartVerification(VerificationRequest),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,7 +105,7 @@ pub struct Switcher {
 
 pub struct App {
     pub client: Client,
-    tx: UnboundedSender<Msg>,
+    pub(super) tx: UnboundedSender<Msg>,
     pub own_user: OwnedUserId,
     pub rooms: Vector<RoomListItem>,
     pub selected: Option<OwnedRoomId>,
@@ -111,6 +118,8 @@ pub struct App {
     pub prefix: bool,
     pub switcher: Option<Switcher>,
     pub show_help: bool,
+    pub modal: Option<Modal>,
+    pub e2ee: Option<e2ee::Status>,
     focused: bool,
     clear_screen: bool,
     quit: bool,
@@ -135,6 +144,8 @@ impl App {
             prefix: false,
             switcher: None,
             show_help: false,
+            modal: None,
+            e2ee: None,
             focused: true,
             clear_screen: false,
             quit: false,
@@ -264,6 +275,8 @@ impl App {
                 }
             }
             Msg::Status(level, text) => self.status = Some((level, text, Instant::now())),
+            Msg::E2ee(m) => self.on_e2ee(m),
+            Msg::StartVerification(req) => self.on_start_verification(req),
         }
     }
 
@@ -446,7 +459,9 @@ impl App {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Paste(s) => {
-                if let Some(sw) = &mut self.switcher {
+                if self.modal.is_some() {
+                    self.on_modal_paste(&s);
+                } else if let Some(sw) = &mut self.switcher {
                     sw.query.push_str(&sanitize::line(&s));
                     sw.selected = 0;
                 } else {
@@ -477,9 +492,14 @@ impl App {
                         selected: 0,
                     })
                 }
+                KeyCode::Char('e') | KeyCode::Char('E') => self.open_encryption(),
                 KeyCode::Char('g') if ctrl => {}
                 _ => self.error("C-x: undefined key (C-x b: switch room, C-x C-c: quit)"),
             }
+            return;
+        }
+        if self.modal.is_some() {
+            self.on_modal_key(k);
             return;
         }
         if self.switcher.is_some() {
@@ -708,6 +728,14 @@ impl App {
                 self.quit = true;
                 true
             }
+            "encryption" | "e2ee" => {
+                self.open_encryption();
+                true
+            }
+            "verify" => {
+                self.request_verification();
+                true
+            }
             "help" => {
                 self.show_help = true;
                 true
@@ -719,6 +747,11 @@ impl App {
                 false
             }
         }
+    }
+
+    pub fn open_encryption(&mut self) {
+        self.modal = Some(Modal::Encryption);
+        self.refresh_e2ee();
     }
 
     /// `/join`: accept the selected invite; `/join #room:server`: join that.
