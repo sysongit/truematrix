@@ -8,6 +8,7 @@ FROM docker.io/library/rust:1-alpine
 RUN apk add --no-cache \
         musl-dev \
         gcc \
+        mold \
         make \
         perl \
         git \

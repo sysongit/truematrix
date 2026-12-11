@@ -18,11 +18,12 @@ usage() {
 usage: ./dev <command> [args...]
 
   image             build the dev container image
-  build [args]      cargo build --release (static musl binary)
+  build [args]      fast debug build, for trying changes (seconds)
+  release [args]    optimized build, for real use (minutes)
   dist              smallest binary for publishing (full LTO, slow)
   check             fmt --check, clippy -D warnings, cargo deny
   test [args]       cargo test
-  run [args]        run truematrix inside the container (TTY attached)
+  run [args]        debug-build and run truematrix in the container
   shell             interactive shell in the dev container
   cargo <args>      any cargo command
   pod up|down|logs|reset
@@ -33,7 +34,7 @@ Environment:
                         "matrix.example.org:192.168.1.3" (space-separated),
                         to reach a LAN server by name without hairpin NAT
 
-The release binary ends up in target/${TARGET}/release/truematrix
+Binaries end up in target/${TARGET}/{debug,release,dist}/truematrix
 EOF
 }
 
@@ -117,13 +118,15 @@ pod_cmd() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
     image)  build_image ;;
-    build)  in_container cargo build --release --locked "$@"
+    build)  in_container cargo build --locked "$@"
+            echo "-> target/${TARGET}/debug/truematrix" ;;
+    release) in_container cargo build --release --locked "$@"
             echo "-> target/${TARGET}/release/truematrix" ;;
     dist)   in_container cargo build --profile dist --locked "$@"
             echo "-> target/${TARGET}/dist/truematrix" ;;
     check)  in_container sh -c 'cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo deny check' ;;
     test)   in_container cargo test --locked "$@" ;;
-    run)    in_container cargo run --release --locked -- "$@" ;;
+    run)    in_container cargo run --locked -- "$@" ;;
     shell)  in_container sh "$@" ;;
     cargo)  in_container cargo "$@" ;;
     pod)    pod_cmd "$@" ;;

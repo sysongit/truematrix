@@ -109,8 +109,9 @@ process environment can read them).
 Everything happens inside podman; the host needs only `podman` and `bash`.
 
 ```sh
-./dev build            # static musl binary -> target/x86_64-unknown-linux-musl/release/truematrix
-./dev cargo build      # debug build (faster) -> target/x86_64-unknown-linux-musl/debug/truematrix
+./dev build            # debug build, ~2 s after a change -> target/x86_64-unknown-linux-musl/debug/truematrix
+./dev release          # optimized, minutes -> target/x86_64-unknown-linux-musl/release/truematrix
+./dev dist             # smallest, for publishing (~15 min) -> .../dist/truematrix
 ./dev check            # rustfmt, clippy, cargo-deny (licenses, advisories)
 ./dev test
 ./dev run server-info matrix.org

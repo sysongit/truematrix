@@ -3,4 +3,5 @@ target = "x86_64-unknown-linux-musl"
 
 [target.x86_64-unknown-linux-musl]
 # Explicit, even though it's the musl default: we ship one static executable.
-rustflags = ["-C", "target-feature=+crt-static"]
+# mold links the ~200 MB debug binary in about a second (GNU ld: ~9 s).
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-fuse-ld=mold"]
