@@ -61,7 +61,8 @@ message opens its thread (or starts one), and what you send there goes into
 the thread; `C-g` goes back to the room.
 
 The line above the composer shows who's typing. Under a message: its
-reactions (yours highlighted) and who has read up to it.
+reactions (yours highlighted). Your messages end with ✓ once sent and ✓✓
+once someone has read them; `i` on a message lists who has read up to it.
 Logs go to `truematrix.log` in the data directory.
 
 Command-line tools, for scripting and debugging:

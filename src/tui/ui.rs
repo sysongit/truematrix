@@ -2,6 +2,7 @@
 //! it's only about layout and style.
 
 use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::images::{Images, Slot};
@@ -328,6 +329,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let sel = view.selected.clone();
     let images = &mut app.images;
     let in_thread = app.thread.is_some();
+    let read_own = own_messages_read(&view.items, &me);
     // Image previews: (bottom-up index of the image's top row, its item).
     let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
     // Adds item `idx` to `rows`; returns its row range if it's the selection.
@@ -336,7 +338,9 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
             let item = &items[idx];
             let prev = idx.checked_sub(1).map(|p| &*items[p]);
             let selected = sel.as_deref() == Some(item.unique_id().0.as_str());
-            let (lines, image_at) = item_lines(item, prev, width, &me, selected, in_thread, images);
+            let (lines, image_at) = item_lines(
+                item, prev, width, &me, selected, in_thread, &read_own, images,
+            );
             let start = rows.len();
             let n = lines.len();
             rows.extend(lines.into_iter().rev());
@@ -422,6 +426,23 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// Our own messages that someone else has read. A read receipt marks a
+/// message and everything before it as read.
+fn own_messages_read(items: &Vector<Arc<TimelineItem>>, me: &UserId) -> HashSet<String> {
+    let mut read = HashSet::new();
+    let mut seen = false;
+    for item in items.iter().rev() {
+        let Some(ev) = item.as_event() else { continue };
+        if !seen && ev.read_receipts().keys().any(|u| u != me) {
+            seen = true;
+        }
+        if seen && ev.sender() == me {
+            read.insert(item.unique_id().0.clone());
+        }
+    }
+    read
+}
+
 /// Width of the sender column.
 fn sender_width(width: usize) -> usize {
     (width / 6).clamp(8, 20)
@@ -443,6 +464,7 @@ fn item_lines(
     me: &UserId,
     selected: bool,
     in_thread: bool,
+    read_own: &HashSet<String>,
     images: &mut Images,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let lines = match item.kind() {
@@ -468,6 +490,9 @@ fn item_lines(
         }
         TimelineItemKind::Event(ev) => {
             let mut e = render::event(ev, me);
+            if ev.sender() == me {
+                e.read = Some(read_own.contains(&item.unique_id().0));
+            }
             if in_thread {
                 // We're looking at the thread itself.
                 e.thread = None;
@@ -593,7 +618,11 @@ fn event_lines(
         suffix.push(Span::styled(" (edited)", Style::new().dark_gray()));
     }
     match e.state {
-        SendState::Sent => {}
+        SendState::Sent => match e.read {
+            Some(true) => suffix.push(Span::styled(" ✓✓", Style::new().cyan())),
+            Some(false) => suffix.push(Span::styled(" ✓", Style::new().dark_gray())),
+            None => {}
+        },
         SendState::Sending => suffix.push(Span::styled(" (sending)", Style::new().dark_gray())),
         SendState::Failed => {
             suffix.push(Span::styled(" (failed to send)", Style::new().red().bold()))
@@ -684,20 +713,6 @@ fn event_lines(
         text.push_str("  (t opens)");
         let text = truncate(&text, body_w);
         lines.push(row(vec![Span::styled(text, Style::new().cyan())]));
-    }
-    if !e.seen_by.is_empty() {
-        const MAX: usize = 4;
-        let mut names: Vec<String> = e
-            .seen_by
-            .iter()
-            .take(MAX)
-            .map(|u| u.localpart().to_owned())
-            .collect();
-        if e.seen_by.len() > MAX {
-            names.push(format!("+{}", e.seen_by.len() - MAX));
-        }
-        let text = truncate(&format!("seen by {}", names.join(", ")), body_w);
-        lines.push(row(vec![Span::styled(text, Style::new().dark_gray())]));
     }
     (lines, image_at)
 }

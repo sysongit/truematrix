@@ -60,6 +60,9 @@ pub struct Event {
     pub seen_by: Vec<OwnedUserId>,
     /// If a thread starts here: its reply count and latest (sender, line).
     pub thread: Option<(u32, Option<(String, String)>)>,
+    /// For our own messages: whether someone else has read them (filled in
+    /// by the interface, which sees the whole timeline).
+    pub read: Option<bool>,
 }
 
 /// `me`: the logged-in user (for "you reacted", and not listing ourselves).
@@ -125,6 +128,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         reactions,
         seen_by,
         thread,
+        read: None,
     }
 }
 
