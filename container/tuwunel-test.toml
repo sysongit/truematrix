@@ -1,0 +1,32 @@
+# Local, throwaway tuwunel for truematrix development.  NOT for production.
+# Plain HTTP on 127.0.0.1 only, no federation, registration gated by a token.
+
+[global]
+server_name = "localhost"
+database_path = "/var/lib/tuwunel"
+
+[global.http.listen]
+address = ["0.0.0.0"]
+port = 8008
+
+[global.federation]
+enable = false
+
+[global.registration]
+enable = true
+token = "truematrix-test"
+
+[global.authentication]
+# Very short access tokens, so every test run exercises token refresh.
+access_token_ttl = 20
+
+# Next-gen auth: built-in OAuth 2.0 server against local accounts
+# (authorization code + device grant + refresh tokens).
+[global.authentication.oidc]
+native_auth = true
+# Test server: skip the per-client approve/deny page.
+require_client_approval = false
+
+[global.well_known]
+client = "http://127.0.0.1:8008"
+

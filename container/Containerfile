@@ -1,0 +1,28 @@
+# truematrix development & build environment.
+#
+# Alpine is musl-native: the host target is x86_64-unknown-linux-musl and
+# rustc links statically by default, including the bundled C deps
+# (SQLite, mimalloc).
+FROM docker.io/library/rust:1-alpine
+
+RUN apk add --no-cache \
+        musl-dev \
+        gcc \
+        make \
+        perl \
+        git \
+        file \
+        curl \
+        ncurses \
+    && rustup component add clippy rustfmt
+
+# cargo-deny: license / advisory / duplicate checks.
+RUN cargo install --locked cargo-deny \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
+
+# CARGO_HOME holds the toolchain; keep the registry cache in a volume instead.
+ENV CARGO_HOME=/usr/local/cargo \
+    CARGO_TARGET_DIR=/work/target \
+    TERM=xterm-256color
+
+WORKDIR /work

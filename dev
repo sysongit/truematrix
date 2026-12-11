@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# truematrix dev wrapper: everything runs inside podman.
+#
+# Rootless podman maps the container's root to your own user, so every file
+# written to the bind-mounted project (target/, .cache/) is owned by you.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE="localhost/truematrix-dev:latest"
+POD="truematrix-test"
+HS_CONTAINER="truematrix-tuwunel"
+HS_IMAGE="ghcr.io/matrix-construct/tuwunel:latest"
+HS_PORT="${TRUEMATRIX_HS_PORT:-8008}"
+TARGET="x86_64-unknown-linux-musl"
+
+usage() {
+    cat <<EOF
+usage: ./dev <command> [args...]
+
+  image             build the dev container image
+  build [args]      cargo build --release (static musl binary)
+  dist              smallest binary for publishing (full LTO, slow)
+  check             fmt --check, clippy -D warnings, cargo deny
+  test [args]       cargo test
+  run [args]        run truematrix inside the container (TTY attached)
+  shell             interactive shell in the dev container
+  cargo <args>      any cargo command
+  pod up|down|logs|reset
+                    local tuwunel test homeserver on 127.0.0.1:${HS_PORT}
+
+Environment:
+  TRUEMATRIX_ADD_HOSTS  extra /etc/hosts entries for the container, e.g.
+                        "matrix.example.org:192.168.1.3" (space-separated),
+                        to reach a LAN server by name without hairpin NAT
+
+The release binary ends up in target/${TARGET}/release/truematrix
+EOF
+}
+
+ensure_image() {
+    if ! podman image exists "$IMAGE"; then
+        build_image
+    fi
+}
+
+build_image() {
+    podman build -t "$IMAGE" -f "$ROOT/container/Containerfile" "$ROOT/container"
+}
+
+# Run a command in the dev container. Host networking so the binary can reach
+# the test homeserver (and real ones) exactly like it would on the host.
+in_container() {
+    ensure_image
+    mkdir -p "$ROOT/.cache/cargo-registry" "$ROOT/.cache/cargo-git" "$ROOT/.cache/home"
+    local tty_flags=(-i)
+    if [[ -t 0 && -t 1 ]]; then tty_flags=(-it); fi
+    local host_flags=()
+    for h in ${TRUEMATRIX_ADD_HOSTS:-}; do host_flags+=(--add-host "$h"); done
+    podman run --rm "${tty_flags[@]}" \
+        --network host \
+        "${host_flags[@]}" \
+        --security-opt label=disable \
+        -v "$ROOT:/work" \
+        -v "$ROOT/.cache/cargo-registry:/usr/local/cargo/registry" \
+        -v "$ROOT/.cache/cargo-git:/usr/local/cargo/git" \
+        -v "$ROOT/.cache/home:/root" \
+        -e TERM="${TERM:-xterm-256color}" \
+        -e COLORTERM="${COLORTERM:-}" \
+        -e RUST_LOG="${RUST_LOG:-}" \
+        -e RUST_BACKTRACE="${RUST_BACKTRACE:-}" \
+        "$IMAGE" "$@"
+}
+
+pod_cmd() {
+    case "${1:-}" in
+        up)
+            if podman container exists "$HS_CONTAINER"; then
+                podman start "$HS_CONTAINER" >/dev/null
+            else
+                podman volume exists truematrix-tuwunel-data || podman volume create truematrix-tuwunel-data >/dev/null
+                podman pod create --name "$POD" -p "127.0.0.1:${HS_PORT}:8008" >/dev/null
+                podman run -d --pod "$POD" --name "$HS_CONTAINER" \
+                    --security-opt label=disable \
+                    -v "$ROOT/container/tuwunel-test.toml:/etc/tuwunel.toml:ro" \
+                    -v truematrix-tuwunel-data:/var/lib/tuwunel \
+                    -e TUWUNEL_CONFIG=/etc/tuwunel.toml \
+                    "$HS_IMAGE" >/dev/null
+            fi
+            echo "waiting for tuwunel on http://127.0.0.1:${HS_PORT} ..."
+            for _ in $(seq 1 60); do
+                if curl -fsS "http://127.0.0.1:${HS_PORT}/_matrix/client/versions" >/dev/null 2>&1; then
+                    echo "up. registration token: truematrix-test"
+                    return 0
+                fi
+                sleep 1
+            done
+            echo "tuwunel did not come up; see ./dev pod logs" >&2
+            return 1
+            ;;
+        down)
+            podman pod rm -f "$POD" >/dev/null 2>&1 || true
+            ;;
+        logs)
+            podman logs -f "$HS_CONTAINER"
+            ;;
+        reset)
+            pod_cmd down
+            podman volume rm -f truematrix-tuwunel-data >/dev/null
+            echo "test homeserver data wiped"
+            ;;
+        *)
+            usage; exit 1
+            ;;
+    esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    image)  build_image ;;
+    build)  in_container cargo build --release --locked "$@"
+            echo "-> target/${TARGET}/release/truematrix" ;;
+    dist)   in_container cargo build --profile dist --locked "$@"
+            echo "-> target/${TARGET}/dist/truematrix" ;;
+    check)  in_container sh -c 'cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo deny check' ;;
+    test)   in_container cargo test --locked "$@" ;;
+    run)    in_container cargo run --release --locked -- "$@" ;;
+    shell)  in_container sh "$@" ;;
+    cargo)  in_container cargo "$@" ;;
+    pod)    pod_cmd "$@" ;;
+    ""|-h|--help|help) usage ;;
+    *)      usage; exit 1 ;;
+esac
