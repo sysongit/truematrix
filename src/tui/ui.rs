@@ -107,10 +107,37 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_timeline(f, app, timeline);
     draw_rule(f, app, rule);
     let first = cursor.0.saturating_sub(visible - 1);
-    let lines: Vec<Line> = rows[first..first + visible]
+    let mut lines: Vec<Line> = rows[first..first + visible]
         .iter()
         .map(|r| Line::raw(r.clone()))
         .collect();
+    // Faded hints after the cursor: a placeholder, or command help.
+    let text = app.composer.text();
+    let at_end = cursor.0 + 1 == rows.len() && cursor.1 == rows[cursor.0].width();
+    if at_end && let Some(last) = lines.last_mut() {
+        let room = text_w.saturating_sub(last.width() + 1);
+        for span in composer_hint(&text, app) {
+            last.spans.push(span);
+        }
+        // Don't run past the edge.
+        let mut used = 0;
+        let mut kept = Vec::new();
+        for (i, s) in last.spans.drain(..).enumerate() {
+            if i == 0 {
+                kept.push(s);
+                continue;
+            }
+            let w = s.width();
+            if used + w > room {
+                let t = truncate(&s.content, room.saturating_sub(used));
+                kept.push(Span::styled(t, s.style));
+                break;
+            }
+            used += w;
+            kept.push(s);
+        }
+        last.spans = kept;
+    }
     f.render_widget(Paragraph::new(lines), composer);
     if app.switcher.is_none() && !app.show_help && app.modal.is_none() {
         f.set_cursor_position(Position::new(
@@ -125,7 +152,52 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     super::modal::draw(f, app, area);
     if app.show_help {
-        draw_help(f, area);
+        draw_help(f, app, area);
+    }
+}
+
+/// Faded text after what's typed: what to do when empty, or the command
+/// being typed.
+fn composer_hint(text: &str, app: &App) -> Vec<Span<'static>> {
+    use super::cmds::{Hint, hint};
+    let faint = theme::faint();
+    if text.is_empty() {
+        if app.selected.is_none() {
+            return vec![];
+        }
+        let what = if app.thread.is_some() {
+            "Reply in the thread"
+        } else {
+            "Write a message"
+        };
+        return vec![Span::styled(
+            format!("{what} · / for commands · F1 for help"),
+            faint.italic(),
+        )];
+    }
+    match hint(text) {
+        Some(Hint::Name { rest, cmd, others }) => {
+            let mut v = vec![Span::styled(rest, theme::dim())];
+            if !cmd.args.is_empty() {
+                v.push(Span::styled(format!(" {}", cmd.args), faint));
+            }
+            v.push(Span::styled(format!("  {}", cmd.help), faint.italic()));
+            if !others.is_empty() {
+                let list: Vec<String> = others.iter().map(|o| format!("/{o}")).collect();
+                v.push(Span::styled(
+                    format!("  (also {}; Tab)", list.join(" ")),
+                    faint,
+                ));
+            } else {
+                v.push(Span::styled("  (Tab)", faint));
+            }
+            v
+        }
+        Some(Hint::Args(cmd)) => vec![
+            Span::styled(cmd.args.to_owned(), faint),
+            Span::styled(format!("  {}", cmd.help), faint.italic()),
+        ],
+        None => vec![],
     }
 }
 
@@ -854,56 +926,132 @@ fn draw_switcher(f: &mut Frame, app: &App, area: Rect) {
     ));
 }
 
-const HELP: &[(&str, &str)] = &[
-    ("Enter", "send"),
-    ("M-Enter, C-j", "new line (also S-Enter where supported)"),
-    ("C-x b", "switch room (type to filter)"),
-    ("M-p / M-n", "previous / next room"),
+/// The help screen: sections of (keys, what they do).
+const HELP: &[(&str, &[(&str, &str)])] = &[
     (
-        "M-↑ / M-↓",
-        "select a message: then r reply, e edit, d delete,",
+        "Rooms",
+        &[
+            ("C-x b", "switch room: type to filter, Enter to go"),
+            ("M-p / M-n", "previous / next room in the list"),
+            ("M-1 … M-0", "rooms 1 to 10"),
+            ("C-x s", "spaces: show only one space's rooms"),
+            ("C-x k", "leave this room (asks first)"),
+            ("click", "a room in the list opens it"),
+        ],
     ),
-    ("", "+ 👍, a react, i details, s save, o open,"),
-    ("", "t thread (open, or start one)"),
-    ("M-1 … M-0", "rooms 1 to 10"),
-    ("PageUp / PageDown, M-v / C-v", "scroll"),
-    ("C-g, Esc", "stop replying/editing; back to newest"),
-    ("C-a C-e C-b C-f M-b M-f", "move"),
-    ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),
-    ("C-/ (C-_)", "undo"),
-    ("↑ / ↓ (C-p / C-n)", "lines, then sent-message history"),
-    ("C-x s", "spaces: limit the room list to one"),
-    ("C-x e", "encryption: set up, recovery key, verify"),
-    ("C-l", "redraw"),
-    ("C-x C-c", "quit"),
-    ("", ""),
-    ("/me <text>", "action"),
-    ("/join [#room:server]", "join a room, or accept the invite"),
-    ("/leave", "leave the room, or decline the invite"),
-    ("/verify [@user]", "verify this device, or someone else"),
-    ("/dm @user, /invite @user", "direct message; invite here"),
-    ("/create <name>", "new private encrypted room"),
-    ("/upload <path>", "send a file"),
-    ("//text", "send text starting with /"),
-    ("", "messages are markdown"),
+    (
+        "Reading",
+        &[
+            (
+                "PageUp / PageDown",
+                "scroll the conversation (also M-v / C-v)",
+            ),
+            ("mouse wheel", "scroll"),
+            ("C-g, Esc", "back to the newest messages"),
+            ("", "older messages load by themselves at the top"),
+        ],
+    ),
+    (
+        "A message",
+        &[
+            ("M-↑ / M-↓", "select a message (or click one), then:"),
+            ("  ↑ ↓", "move the selection"),
+            ("  r, Enter", "reply"),
+            ("  t", "thread: open it, or start one"),
+            ("  e / d", "edit / delete (your messages)"),
+            ("  + / a", "react with 👍 / with another emoji"),
+            ("  s / o", "save / open its file"),
+            ("  i", "details: sender, time, encryption, who read it"),
+            ("  Esc", "done"),
+        ],
+    ),
+    (
+        "Writing",
+        &[
+            ("Enter", "send (messages are markdown)"),
+            ("M-Enter, C-j", "new line"),
+            ("↑ / ↓", "lines, then your sent messages"),
+            ("Tab", "complete a /command"),
+            ("C-x C-f", "send a file"),
+            ("C-a C-e C-b C-f M-b M-f", "move (emacs keys)"),
+            ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),
+            ("C-/", "undo"),
+            ("C-g", "stop replying or editing"),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("C-x e", "encryption: set up, recovery key, verify"),
+            ("F1, M-?", "this help"),
+            ("C-l", "redraw the screen"),
+            ("C-x C-c", "quit"),
+        ],
+    ),
 ];
 
-fn draw_help(f: &mut Frame, area: Rect) {
-    let popup = centered(area, 76, HELP.len() as u16 + 3);
-    f.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" truematrix keys (any key closes) ");
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-    let lines: Vec<Line> = HELP
+fn help_lines() -> Vec<Line<'static>> {
+    const KEY_W: usize = 26;
+    let mut lines = Vec::new();
+    let mut section = |title: &str, rows: Vec<(String, String)>| {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::styled(
+            title.to_owned(),
+            Style::new().fg(Color::White).bold().underlined(),
+        ));
+        for (k, d) in rows {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {k:<KEY_W$}"), theme::key()),
+                Span::raw(d),
+            ]));
+        }
+    };
+    for (title, rows) in HELP {
+        section(
+            title,
+            rows.iter()
+                .map(|(k, d)| (k.to_string(), d.to_string()))
+                .collect(),
+        );
+    }
+    let mut cmds: Vec<(String, String)> = super::cmds::COMMANDS
         .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(format!(" {k:<30}"), Style::new().bold()),
-                Span::raw(*d),
-            ])
+        .map(|c| {
+            let mut k = format!("/{}", c.name);
+            if !c.args.is_empty() {
+                k = format!("{k} {}", c.args);
+            }
+            (k, c.help.to_owned())
         })
         .collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    cmds.push(("//text".into(), "send text that starts with /".into()));
+    section("Commands", cmds);
+    lines
+}
+
+fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
+    let lines = help_lines();
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let popup = centered(area, 84, h);
+    f.render_widget(Clear, popup);
+    let inner_h = h.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let title = if max_scroll > 0 {
+        " Help: ↑ ↓ PageUp PageDown to scroll, any other key closes "
+    } else {
+        " Help: any key closes "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::LightCyan))
+        .title(title);
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    f.render_widget(
+        Paragraph::new(lines).scroll((app.help_scroll as u16, 0)),
+        inner,
+    );
 }

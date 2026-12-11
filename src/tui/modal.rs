@@ -58,6 +58,8 @@ pub enum Purpose {
     ConfirmReset,
     /// A reaction (emoji or :shortcode:) for this message.
     React(TimelineEventItemId),
+    /// A file to send.
+    Upload,
 }
 
 impl Purpose {
@@ -67,6 +69,7 @@ impl Purpose {
             Purpose::Password(_) => " Confirm with your account password ",
             Purpose::ConfirmReset => " Reset encryption identity ",
             Purpose::React(_) => " React ",
+            Purpose::Upload => " Send a file ",
         }
     }
 
@@ -410,6 +413,7 @@ impl App {
                 self.modal = Some(Modal::Busy("Confirming…".into()));
             }
             Purpose::React(item) => self.react(item, &text),
+            Purpose::Upload => self.upload(text.trim()),
             Purpose::ConfirmReset => {
                 if text.trim() == "reset" {
                     self.spawn_op("Resetting encryption…", |c, ask| async move {
@@ -535,6 +539,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
                 Purpose::RecoveryKey => "Type or paste it (spaces don't matter), then Enter.",
                 Purpose::Password(_) => "Your account password, then Enter. Esc cancels.",
                 Purpose::React(_) => "An emoji, or a shortcode like :+1: :heart: :tada: :eyes:",
+                Purpose::Upload => "Path of the file (~ for your home folder)",
                 Purpose::ConfirmReset => {
                     "Creates a new identity: contacts see it changed, your other devices \
                      must be verified again, and messages you can't read now are lost. \

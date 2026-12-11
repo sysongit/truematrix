@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod cmds;
 mod images;
 
 pub use images::Mode as ImageMode;

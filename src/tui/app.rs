@@ -27,7 +27,7 @@ use matrix_sdk::encryption::verification::VerificationRequest;
 use super::actions::Compose;
 use super::composer::{Composer, Vertical};
 use super::images::Images;
-use super::modal::{E2eeMsg, Modal};
+use super::modal::{E2eeMsg, Modal, Purpose};
 use super::ui;
 use crate::e2ee;
 use crate::sanitize;
@@ -153,6 +153,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
     pub compose: Compose,
+    pub help_scroll: usize,
     pub images: Images,
     pub(super) last_typing: Option<Instant>,
     focused: bool,
@@ -191,6 +192,7 @@ impl App {
             modal: None,
             e2ee: None,
             compose: Compose::New,
+            help_scroll: 0,
             images,
             last_typing: None,
             focused: true,
@@ -703,7 +705,22 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
 
         if self.show_help {
-            self.show_help = false;
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll += 1,
+                KeyCode::Char('p') if ctrl => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Char('n') if ctrl => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::Char('v') if alt => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll += 10,
+                KeyCode::Char('v') if ctrl => self.help_scroll += 10,
+                _ => {
+                    self.show_help = false;
+                    self.help_scroll = 0;
+                }
+            }
             return;
         }
         if std::mem::take(&mut self.prefix) {
@@ -717,6 +734,13 @@ impl App {
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') => self.open_encryption(),
                 KeyCode::Char('s') | KeyCode::Char('S') => self.open_spaces(),
+                KeyCode::Char('k') | KeyCode::Char('K') => self.ask_leave(),
+                KeyCode::Char('f') if ctrl => {
+                    self.modal = Some(Modal::Input {
+                        purpose: Purpose::Upload,
+                        text: String::new(),
+                    })
+                }
                 KeyCode::Char('g') if ctrl => {}
                 _ => self.error("C-x: undefined key (C-x b: switch room, C-x C-c: quit)"),
             }
@@ -793,7 +817,11 @@ impl App {
             KeyCode::Char('t') if ctrl => self.composer.transpose(),
             // C-/ and C-_ (sent as C-7 by most terminals).
             KeyCode::Char('/' | '_' | '7') if ctrl => self.composer.undo(),
-            KeyCode::Tab => self.composer.insert_str("    "),
+            KeyCode::Tab => match super::cmds::complete(&self.composer.text()) {
+                Some(rest) => self.composer.insert_str(&rest),
+                None if self.composer.text().starts_with('/') => {}
+                None => self.composer.insert_str("    "),
+            },
             KeyCode::Char(c) if !ctrl && !alt => self.composer.insert_char(c),
             _ => {}
         }
