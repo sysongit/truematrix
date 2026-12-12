@@ -9,6 +9,7 @@ mod images;
 
 pub use images::Mode as ImageMode;
 
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub images: ImageMode,
     pub mouse: bool,

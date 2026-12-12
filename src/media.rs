@@ -196,6 +196,9 @@ fn home() -> Option<PathBuf> {
 /// Where "save" puts files: $XDG_DOWNLOAD_DIR, the Downloads entry of
 /// user-dirs.dirs, ~/Downloads, or the home directory.
 pub fn downloads_dir() -> PathBuf {
+    if let Some(d) = &crate::config::get().downloads {
+        return d.clone();
+    }
     if let Some(d) = std::env::var_os("XDG_DOWNLOAD_DIR") {
         return PathBuf::from(d);
     }

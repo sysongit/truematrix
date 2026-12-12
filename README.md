@@ -135,6 +135,15 @@ For scripts and tests only, `TRUEMATRIX_INSECURE_PASSPHRASE` and
 `TRUEMATRIX_INSECURE_PASSWORD` skip the prompts (anything that can read the
 process environment can read them).
 
+## Settings
+
+`truematrix config` shows where the settings file is
+(`$XDG_CONFIG_HOME/truematrix/config.toml`, or `--config`) and what's in
+effect; the first time, it writes a commented example. Settings: `data-dir`,
+`images` (auto, caca, graphics, halfblocks, off), `mouse`, `downloads`,
+`keyring`. Command-line options and `TRUEMATRIX_*` variables win over the
+file; a misspelled setting is an error that names the valid ones.
+
 ## Building
 
 Everything happens inside podman; the host needs only `podman` and `bash`.

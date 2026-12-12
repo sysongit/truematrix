@@ -5,6 +5,7 @@
 mod account;
 mod clipboard;
 mod commands;
+mod config;
 mod e2ee;
 mod html;
 mod keyring;
@@ -37,9 +38,13 @@ struct Cli {
     #[arg(long, env = "TRUEMATRIX_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
 
-    /// Image previews in the full-screen interface.
-    #[arg(long, env = "TRUEMATRIX_IMAGES", value_enum, default_value = "auto")]
-    images: tui::ImageMode,
+    /// Settings file [default: $XDG_CONFIG_HOME/truematrix/config.toml]
+    #[arg(long, env = "TRUEMATRIX_CONFIG", global = true)]
+    config: Option<PathBuf>,
+
+    /// Image previews in the full-screen interface [default: auto]
+    #[arg(long, env = "TRUEMATRIX_IMAGES", value_enum)]
+    images: Option<tui::ImageMode>,
 
     /// Don't use the mouse in the interface (leaves text selection to the
     /// terminal without holding Shift).
@@ -83,6 +88,9 @@ enum Command {
         #[command(subcommand)]
         action: Option<KeyringAction>,
     },
+    /// Show the settings file and what's in effect (writes a commented
+    /// example when there's no file yet).
+    Config,
     /// Join a room (or accept an invite).
     Join {
         /// Room ID (!...) or alias (#...).
@@ -295,10 +303,21 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let data_dir = match cli.data_dir {
+    let config_path = cli.config.clone().or_else(config::default_path);
+    config::load(config_path.as_deref())?;
+    let settings = config::get();
+    let data_dir = match cli.data_dir.clone().or_else(|| settings.data_dir.clone()) {
         Some(d) => d,
         None => Account::default_dir()?,
     };
+    let tui_opts = tui::Options {
+        images: cli
+            .images
+            .or(settings.images)
+            .unwrap_or(tui::ImageMode::Auto),
+        mouse: !cli.no_mouse && settings.mouse.unwrap_or(true),
+    };
+    let keyring_default = settings.keyring.unwrap_or(true);
 
     let Some(command) = cli.command else {
         let account = Account::open(&data_dir)?;
@@ -307,27 +326,14 @@ async fn run(cli: Cli) -> Result<()> {
             // First run: log in, then straight into the interface.
             println!("Welcome to truematrix. Let's log in.");
             let server = prompt_line("Homeserver (for example matrix.org): ")?;
-            let session = login::login(account, &server, login::Method::Auto, None, true).await?;
-            return tui::run(
-                session,
-                tui::Options {
-                    images: cli.images,
-                    mouse: !cli.no_mouse,
-                },
-            )
-            .await;
+            let session =
+                login::login(account, &server, login::Method::Auto, None, keyring_default).await?;
+            return tui::run(session, tui_opts).await;
         }
         let passphrase = account.secret().await?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
-        return tui::run(
-            session,
-            tui::Options {
-                images: cli.images,
-                mouse: !cli.no_mouse,
-            },
-        )
-        .await;
+        return tui::run(session, tui_opts).await;
     };
 
     match command {
@@ -343,18 +349,39 @@ async fn run(cli: Cli) -> Result<()> {
             if !no_open {
                 log_to_file(&data_dir)?;
             }
-            let session = login::login(account, &server, method, user, !no_keyring).await?;
+            let session = login::login(
+                account,
+                &server,
+                method,
+                user,
+                !no_keyring && keyring_default,
+            )
+            .await?;
             if no_open || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
                 return Ok(());
             }
-            tui::run(
-                session,
-                tui::Options {
-                    images: cli.images,
-                    mouse: !cli.no_mouse,
-                },
-            )
-            .await
+            tui::run(session, tui_opts).await
+        }
+        Command::Config => {
+            let Some(path) = config_path else {
+                anyhow::bail!("no settings file location ($HOME isn't set; use --config)");
+            };
+            if config::write_example(&path)? {
+                println!("Wrote an example (all commented out): {}", path.display());
+            } else {
+                println!("Settings file: {}", path.display());
+            }
+            println!();
+            println!("In effect:");
+            println!("  data-dir   {}", data_dir.display());
+            println!(
+                "  images     {}",
+                format!("{:?}", tui_opts.images).to_lowercase()
+            );
+            println!("  mouse      {}", tui_opts.mouse);
+            println!("  downloads  {}", media::downloads_dir().display());
+            println!("  keyring    {}", keyring_default);
+            Ok(())
         }
         Command::Keyring { action } => {
             let account = Account::open(&data_dir)?;
@@ -404,6 +431,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::ServerInfo { .. }
                 | Command::Login { .. }
                 | Command::Keyring { .. }
+                | Command::Config
                 | Command::Logout => {
                     unreachable!()
                 }

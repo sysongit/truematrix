@@ -31,7 +31,8 @@ const MAX_ORIGINAL: u64 = 20_000_000;
 const MAX_CACHED: usize = 200;
 
 /// How to show images, from `--images`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Character art if img2txt (libcaca) is installed, else the terminal's
     /// graphics, else half blocks.
