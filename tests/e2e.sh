@@ -104,7 +104,20 @@ start() {
         TRUEMATRIX_INSECURE_PASSWORD="pw-${who%%-*}" "$BIN" --data-dir "$WORK/$who" "$@")
     tmux new-session -d -s "$s" -x 120 -y 35 "$cmd; echo \"[exit \$?]\"; sleep 3600"
 }
-stop() { tmux kill-session -t "$1" 2>/dev/null || true; }
+# Closes the terminal and waits (up to 15 s) for what ran in it to exit, so
+# its account is free again.
+stop() {
+    local shell pids p
+    shell=$(tmux display -p -t "$1" '#{pane_pid}' 2>/dev/null) || return 0
+    pids="$shell $(pgrep -P "$shell" | tr '\n' ' ')"
+    tmux kill-session -t "$1" 2>/dev/null || true
+    for _ in $(seq 75); do
+        local alive=""
+        for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [ -z "$alive" ] && return 0
+        sleep 0.2
+    done
+}
 type_text() { tmux send-keys -t "$1" -l -- "$2"; }
 keys() {
     local s=$1
@@ -228,7 +241,10 @@ t_refresh() {
 t_tui() {
     start bob bob
     wait_screen bob "E2E room"
-    keys bob M-1
+    # By name: other tests add rooms, so it's not necessarily the first.
+    keys bob C-x b
+    type_text bob "E2E room"
+    keys bob Enter
     wait_screen bob "after the token expired"
     type_text bob "typed in the interface"
     keys bob Enter
