@@ -45,7 +45,13 @@ impl Session {
             .homeserver_url(&stored.homeserver)
             .build()
             .await
-            .context("opening the local store")?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "can't open the local data in {} ({e}). If it's damaged, start \
+                     over: truematrix logout, then truematrix login",
+                    account.store_dir().display()
+                )
+            })?;
 
         match stored.auth {
             StoredAuth::OAuth(s) => client

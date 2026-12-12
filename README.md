@@ -108,9 +108,19 @@ trusted (possible impersonation); a faint `?` means the key came from the
 backup (`i` on the message says so), so the sender can't be proven, which is
 normal for history restored on a new device.
 
-A passphrase is asked at every start: it encrypts the login session and all
-local data (`$XDG_DATA_HOME/truematrix`, or `--data-dir`). Forgetting it means
-logging in again as a new device.
+The login session and all local data (`$XDG_DATA_HOME/truematrix`, or
+`--data-dir`) are encrypted. With a system keyring (GNOME Keyring, KWallet,
+KeePassXC: anything offering the Secret Service), login generates a random key
+and keeps it there: nothing to type. Without one, or with `login
+--no-keyring`, you choose a passphrase and type it at every start;
+`truematrix keyring remember` saves it in the keyring later (typing it still
+works where the keyring can't be reached, over SSH for example), `keyring
+forget` removes it, `keyring` shows which is used. A generated key exists only
+in the keyring: losing it means logging in again as a new device (your
+recovery key brings the history back), as does forgetting a passphrase.
+
+If the local data gets damaged, `truematrix logout` still removes it, so you
+can log in again.
 
 Only one truematrix process can use an account at a time: two would corrupt
 encryption state and race token refreshes.

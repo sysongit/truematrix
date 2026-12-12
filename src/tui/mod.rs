@@ -69,7 +69,7 @@ pub async fn run(session: Session, opts: Options) -> Result<()> {
         let _ = redraw.send(Msg::Redraw);
     })
     .await;
-    spawn_sync_watch(sync.clone(), tx.clone());
+    spawn_sync_watch(sync.clone(), client.clone(), tx.clone());
     spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
     spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
     sync.start().await;
@@ -170,7 +170,7 @@ fn spawn_room_list(
 }
 
 /// Report connection state; restart sync after an unexpected error.
-fn spawn_sync_watch(sync: Arc<SyncService>, tx: UnboundedSender<Msg>) {
+fn spawn_sync_watch(sync: Arc<SyncService>, client: Client, tx: UnboundedSender<Msg>) {
     let mut list_state = sync.room_list_service().state();
     let tx2 = tx.clone();
     tokio::spawn(async move {
@@ -184,13 +184,24 @@ fn spawn_sync_watch(sync: Arc<SyncService>, tx: UnboundedSender<Msg>) {
     tokio::spawn(async move {
         let mut state = sync.state();
         while let Some(s) = state.next().await {
-            let error = matches!(s, sync_service::State::Error(_));
+            let error = matches!(
+                s,
+                sync_service::State::Error(_) | sync_service::State::Offline
+            );
             if tx.send(Msg::SyncState(s)).is_err() {
                 break;
             }
             if error {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                sync.start().await;
+                // Not worth retrying if the server ended this session.
+                if sync::signed_out(&client).await {
+                    sync.stop().await;
+                    let _ = tx.send(Msg::SignedOut);
+                    break;
+                }
+                if matches!(sync.state().get(), sync_service::State::Error(_)) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    sync.start().await;
+                }
             }
         }
     });

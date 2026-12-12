@@ -105,6 +105,8 @@ pub enum Msg {
     SelectRoom(OwnedRoomId),
     /// The spaces we're in, each with the rooms in it.
     Spaces(Vec<SpaceFilter>),
+    /// The server ended this session.
+    SignedOut,
     /// A room turned out to be bridged to this network.
     Network {
         room: OwnedRoomId,
@@ -134,6 +136,8 @@ pub enum Connection {
     Online,
     Offline,
     Error(String),
+    /// The server ended this session; nothing more will happen.
+    SignedOut,
 }
 
 /// One room's timeline, kept while the app runs so switching back is instant.
@@ -330,6 +334,7 @@ impl App {
                 self.networks.insert(room, network);
                 self.refresh_filter();
             }
+            Msg::SyncState(_) if self.connection == Connection::SignedOut => {}
             Msg::SyncState(s) => {
                 self.connection = match s {
                     sync_service::State::Running if self.list_running => Connection::Online,
@@ -340,6 +345,20 @@ impl App {
                     sync_service::State::Error(e) => Connection::Error(e.to_string()),
                     sync_service::State::Terminated => Connection::Offline,
                 };
+            }
+            Msg::SignedOut => {
+                self.connection = Connection::SignedOut;
+                self.modal = Some(Modal::Info {
+                    title: " Signed out ".into(),
+                    lines: vec![
+                        "The server no longer accepts this device: it was removed".into(),
+                        "from your account elsewhere, or the session ended.".into(),
+                        String::new(),
+                        "Quit (C-x C-c), then to log in again:".into(),
+                        "    truematrix logout".into(),
+                        "    truematrix login".into(),
+                    ],
+                });
             }
             Msg::ListRunning(running) => {
                 self.list_running = running;

@@ -114,6 +114,40 @@ impl Account {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The secret that unlocks this account: from the environment, the
+    /// system keyring, or typed (when the keyring holds only a remembered
+    /// passphrase and can't be reached, typing it still works).
+    pub async fn secret(&self) -> Result<Zeroizing<String>> {
+        if let Ok(p) = std::env::var(PASSPHRASE_ENV) {
+            return Ok(Zeroizing::new(p));
+        }
+        let Some(kind) = crate::keyring::kind(&self.dir) else {
+            return prompt_passphrase(false);
+        };
+        match crate::keyring::get(&self.dir).await {
+            Ok(Some(s)) => Ok(s),
+            Ok(None) if kind == crate::keyring::Kind::Generated => bail!(
+                "this account's key is missing from the system keyring. Log in again: \
+                 truematrix logout, then truematrix login"
+            ),
+            Err(e) if kind == crate::keyring::Kind::Generated => {
+                Err(crate::keyring::unreachable_error(&self.dir, &e))
+            }
+            Ok(None) => {
+                eprintln!("The keyring no longer remembers your passphrase.");
+                prompt_passphrase(false)
+            }
+            Err(e) => {
+                eprintln!("{e:#}; type your passphrase instead.");
+                prompt_passphrase(false)
+            }
+        }
+    }
+
     pub fn store_dir(&self) -> PathBuf {
         self.dir.join("store")
     }

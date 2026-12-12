@@ -402,6 +402,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Connection::Online => ("online".to_owned(), Color::LightGreen),
         Connection::Offline => ("offline, retrying".to_owned(), Color::LightRed),
         Connection::Error(e) => (format!("sync error: {e}"), Color::LightRed),
+        Connection::SignedOut => (
+            "signed out: log in again (truematrix logout, then login)".to_owned(),
+            Color::LightRed,
+        ),
     };
     let mut spans = vec![
         Span::styled(" ● ", Style::new().fg(dot)),

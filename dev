@@ -97,6 +97,7 @@ e2e_cmd() {
         -v "$ROOT:/work" \
         -e TRUEMATRIX_BIN="/work/target/$TARGET/debug/truematrix" \
         --name "$E2E_POD-tests" \
+        --cap-add=IPC_LOCK \
         -e E2E_KEEP="${E2E_KEEP:-}" -e E2E_PAUSE="${E2E_PAUSE:-}" \
         "$IMAGE" bash /work/tests/e2e.sh "$@"
 }

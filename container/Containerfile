@@ -22,7 +22,7 @@ RUN cargo install --locked cargo-deny \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
 # End-to-end tests (./dev e2e) drive the interface through tmux.
-RUN apk add --no-cache bash tmux jq
+RUN apk add --no-cache bash tmux jq dbus gnome-keyring
 
 # CARGO_HOME holds the toolchain; keep the registry cache in a volume instead.
 ENV CARGO_HOME=/usr/local/cargo \

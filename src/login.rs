@@ -49,6 +49,7 @@ pub async fn login(
     server: &str,
     method: Method,
     username: Option<String>,
+    use_keyring: bool,
 ) -> Result<Session> {
     if account.has_session() {
         bail!("already logged in; run `truematrix logout` first");
@@ -82,11 +83,32 @@ pub async fn login(
 
     // Ask for the passphrase before creating anything on the server, so that
     // aborting here leaves no orphan device behind.
-    eprintln!("Choose a passphrase to encrypt your local data. You'll type it at every start.");
-    let passphrase = prompt_passphrase(true)?;
     // Leftovers from an earlier, unfinished login would be encrypted with
     // another passphrase.
     account.wipe()?;
+    let passphrase = if std::env::var(crate::account::PASSPHRASE_ENV).is_err()
+        && use_keyring
+        && crate::keyring::available().await
+    {
+        let secret = crate::keyring::generate()?;
+        crate::keyring::store(account.dir(), &secret, crate::keyring::Kind::Generated).await?;
+        eprintln!(
+            "Your local data is encrypted with a key kept in the system keyring: \
+             no passphrase to type."
+        );
+        secret
+    } else {
+        if use_keyring && std::env::var(crate::account::PASSPHRASE_ENV).is_err() {
+            eprintln!("(No system keyring here.)");
+        }
+        eprintln!("Choose a passphrase to encrypt your local data. You'll type it at every start.");
+        let p = prompt_passphrase(true)?;
+        // An old keyring entry for this directory would shadow it.
+        if crate::keyring::kind(account.dir()).is_some() {
+            let _ = crate::keyring::forget(account.dir()).await;
+        }
+        p
+    };
     let key = SessionKey::new(&passphrase)?;
     let client = client_builder(&account, &passphrase)
         .homeserver_url(&homeserver)

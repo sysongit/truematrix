@@ -13,6 +13,41 @@ use crate::session::Session;
 /// How long to wait for the first sliding sync responses.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Shown when the server no longer accepts this device.
+pub const SIGNED_OUT: &str = "this device was signed out (removed from your account \
+    elsewhere, or the server ended the session). To log in again: truematrix logout, \
+    then truematrix login";
+
+/// Whether the server has ended this session. False when it still accepts
+/// it, or can't be reached (that's being offline, not signed out).
+pub async fn signed_out(client: &Client) -> bool {
+    match client.whoami().await {
+        Ok(_) => false,
+        Err(e) => is_signed_out(&e),
+    }
+}
+
+fn is_signed_out(e: &matrix_sdk::HttpError) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    use matrix_sdk::{HttpError, RefreshTokenError};
+    if matches!(e.client_api_error_kind(), Some(ErrorKind::UnknownToken(_))) {
+        return true;
+    }
+    match e {
+        HttpError::RefreshToken(RefreshTokenError::RefreshTokenRequired) => true,
+        // The spec says 401 M_UNKNOWN_TOKEN for a refresh token that's no
+        // longer valid; tuwunel answers 403 M_FORBIDDEN.
+        HttpError::RefreshToken(RefreshTokenError::MatrixAuth(inner)) => inner
+            .as_client_api_error()
+            .is_some_and(|a| matches!(a.status_code.as_u16(), 401 | 403)),
+        // OAuth: the grant is gone (the SDK's own test, which isn't public).
+        HttpError::RefreshToken(RefreshTokenError::OAuth(o)) => {
+            format!("{o:?}").contains("InvalidGrant")
+        }
+        _ => false,
+    }
+}
+
 /// Start sliding sync and wait until the room list has been loaded.
 pub async fn start_sync(session: &Session) -> Result<SyncService> {
     let sync = SyncService::builder(session.client.clone())
@@ -66,9 +101,17 @@ pub async fn start_sync(session: &Session) -> Result<SyncService> {
         }
         Ok(())
     };
-    tokio::time::timeout(SYNC_TIMEOUT, wait)
+    let started = tokio::time::timeout(SYNC_TIMEOUT, wait)
         .await
-        .map_err(|_| anyhow!("timed out waiting for the server"))??;
+        .map_err(|_| anyhow!("timed out waiting for the server"))
+        .and_then(|r| r);
+    if let Err(e) = started {
+        sync.stop().await;
+        if signed_out(&session.client).await {
+            bail!(SIGNED_OUT);
+        }
+        return Err(e);
+    }
     ensure_keys_uploaded(&session.client).await?;
     Ok(sync)
 }

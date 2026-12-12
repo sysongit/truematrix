@@ -5,6 +5,7 @@
 mod account;
 mod commands;
 mod e2ee;
+mod keyring;
 mod login;
 mod media;
 mod names;
@@ -20,7 +21,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use matrix_sdk::Client;
 
-use crate::account::{Account, prompt_passphrase};
+use crate::account::Account;
 use crate::session::Session;
 
 // musl's allocator is slow under contention; the SDK is very allocation-heavy.
@@ -65,12 +66,21 @@ enum Command {
         /// Username, for password login (asked if missing).
         #[arg(long)]
         user: Option<String>,
+        /// Use a passphrase even if a system keyring is available.
+        #[arg(long)]
+        no_keyring: bool,
         /// Just log in; don't open the interface afterwards.
         #[arg(long)]
         no_open: bool,
     },
     /// Log out: delete this device on the server and all local data.
     Logout,
+    /// Where the key to your local data is kept: the system keyring or a
+    /// passphrase you type.
+    Keyring {
+        #[command(subcommand)]
+        action: Option<KeyringAction>,
+    },
     /// Join a room (or accept an invite).
     Join {
         /// Room ID (!...) or alias (#...).
@@ -112,6 +122,16 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+pub enum KeyringAction {
+    /// Show where the key is kept (default).
+    Status,
+    /// Save your passphrase in the system keyring, so you don't type it.
+    Remember,
+    /// Remove your passphrase from the system keyring; type it again.
+    Forget,
+}
+
+#[derive(Subcommand)]
 pub enum EncryptionAction {
     /// Show the encryption state of the account and this device (default).
     Status,
@@ -149,6 +169,65 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
 
 /// Log to `truematrix.log` in the account dir (the TUI owns the screen).
 /// Replaced at each start; private to the user like the rest of the dir.
+async fn keyring_command(account: &Account, action: KeyringAction) -> Result<()> {
+    use keyring::Kind;
+    let kind = keyring::kind(account.dir());
+    match action {
+        KeyringAction::Status => {
+            println!(
+                "{}",
+                match kind {
+                    Some(Kind::Generated) =>
+                        "key: generated, kept in the system keyring (there is no passphrase)",
+                    Some(Kind::Passphrase) =>
+                        "key: your passphrase, remembered by the system keyring",
+                    None => "key: your passphrase, typed at every start",
+                }
+            );
+            let reachable = keyring::available().await;
+            println!(
+                "system keyring: {}",
+                if reachable {
+                    "available"
+                } else {
+                    "not available here"
+                }
+            );
+            Ok(())
+        }
+        KeyringAction::Remember => {
+            if kind.is_some() {
+                anyhow::bail!("the system keyring already holds this account's key");
+            }
+            if !account.has_session() {
+                anyhow::bail!("not logged in");
+            }
+            if !keyring::available().await {
+                anyhow::bail!("no system keyring is available here");
+            }
+            let passphrase = account::prompt_passphrase(false)?;
+            // Check it before saving it.
+            account.load_session(&passphrase)?;
+            keyring::store(account.dir(), &passphrase, Kind::Passphrase).await?;
+            eprintln!("Saved: truematrix won't ask for your passphrase anymore.");
+            Ok(())
+        }
+        KeyringAction::Forget => match kind {
+            None => anyhow::bail!("the system keyring doesn't hold this account's key"),
+            Some(Kind::Generated) => anyhow::bail!(
+                "this account's key was generated and only the keyring has it; there is \
+                 no passphrase to fall back to. To use one: truematrix logout, then \
+                 truematrix login --no-keyring"
+            ),
+            Some(Kind::Passphrase) => {
+                keyring::forget(account.dir()).await?;
+                eprintln!("Removed: you'll type your passphrase at every start again.");
+                Ok(())
+            }
+        },
+    }
+}
+
 /// Ask for one line on the terminal.
 fn prompt_line(prompt: &str) -> Result<String> {
     use std::io::Write;
@@ -190,8 +269,12 @@ async fn main() {
     // Logging in continues into the interface: log to the file then.
     let opens_tui = matches!(cli.command, Some(Command::Login { no_open: false, .. }));
     if cli.command.is_some() && !opens_tui {
+        // On the terminal, only our own warnings: the SDK's internals would
+        // bury the one error line that matters (RUST_LOG shows them).
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "off,truematrix=warn".into());
         tracing_subscriber::fmt()
-            .with_env_filter(log_filter())
+            .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .init();
     }
@@ -222,7 +305,7 @@ async fn run(cli: Cli) -> Result<()> {
             // First run: log in, then straight into the interface.
             println!("Welcome to truematrix. Let's log in.");
             let server = prompt_line("Homeserver (for example matrix.org): ")?;
-            let session = login::login(account, &server, login::Method::Auto, None).await?;
+            let session = login::login(account, &server, login::Method::Auto, None, true).await?;
             return tui::run(
                 session,
                 tui::Options {
@@ -232,7 +315,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await;
         }
-        let passphrase = prompt_passphrase(false)?;
+        let passphrase = account.secret().await?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
         return tui::run(
@@ -251,13 +334,14 @@ async fn run(cli: Cli) -> Result<()> {
             server,
             method,
             user,
+            no_keyring,
             no_open,
         } => {
             let account = Account::open(&data_dir)?;
             if !no_open {
                 log_to_file(&data_dir)?;
             }
-            let session = login::login(account, &server, method, user).await?;
+            let session = login::login(account, &server, method, user, !no_keyring).await?;
             if no_open || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
                 return Ok(());
             }
@@ -270,13 +354,40 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Command::Keyring { action } => {
+            let account = Account::open(&data_dir)?;
+            keyring_command(&account, action.unwrap_or(KeyringAction::Status)).await
+        }
+        Command::Logout => {
+            let account = Account::open(&data_dir)?;
+            let passphrase = account.secret().await?;
+            // Checks the passphrase before anything is removed.
+            account.load_session(&passphrase)?;
+            match Session::restore(account, &passphrase).await {
+                Ok(session) => commands::logout(session).await,
+                Err(e) => {
+                    // Local data that can't be opened (damaged): remove it
+                    // anyway, or there'd be no way to log in again.
+                    let account = Account::open(&data_dir)?;
+                    eprintln!("warning: {e:#}");
+                    account.wipe()?;
+                    if keyring::kind(account.dir()).is_some() {
+                        let _ = keyring::forget(account.dir()).await;
+                    }
+                    eprintln!(
+                        "Local data removed. This device couldn't sign out on the server: \
+                         remove it from another client (it's listed with your devices)."
+                    );
+                    Ok(())
+                }
+            }
+        }
         command => {
             let account = Account::open(&data_dir)?;
-            let passphrase = prompt_passphrase(false)?;
+            let passphrase = account.secret().await?;
             let session = Session::restore(account, &passphrase).await?;
             drop(passphrase);
             match command {
-                Command::Logout => commands::logout(session).await,
                 Command::Whoami => commands::whoami(&session).await,
                 Command::Encryption { action } => commands::encryption(&session, action).await,
                 Command::Verify { wait } => commands::verify(&session, wait).await,
@@ -288,7 +399,12 @@ async fn run(cli: Cli) -> Result<()> {
                     history,
                     no_follow,
                 } => commands::tail(&session, &room, history, !no_follow).await,
-                Command::ServerInfo { .. } | Command::Login { .. } => unreachable!(),
+                Command::ServerInfo { .. }
+                | Command::Login { .. }
+                | Command::Keyring { .. }
+                | Command::Logout => {
+                    unreachable!()
+                }
             }
         }
     }

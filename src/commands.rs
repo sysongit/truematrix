@@ -44,6 +44,11 @@ pub async fn logout(session: Session) -> Result<()> {
     }
     drop(session.client);
     session.account.wipe()?;
+    if crate::keyring::kind(session.account.dir()).is_some()
+        && let Err(e) = crate::keyring::forget(session.account.dir()).await
+    {
+        eprintln!("warning: couldn't remove the key from the system keyring ({e:#})");
+    }
     eprintln!("Logged out; local session and stores removed.");
     Ok(())
 }

@@ -257,6 +257,131 @@ t_verify() {
     expect "verified" "$out"
 }
 
+t_passphrase() {
+    local out
+    out=$(TRUEMATRIX_INSECURE_PASSPHRASE=wrong "$BIN" --data-dir "$WORK/alice" whoami 2>&1) &&
+        fail "a wrong passphrase was accepted: $out"
+    expect "passphrase" "$out"
+    refute "panicked" "$out"
+}
+
+t_resize() {
+    # Tiny and odd sizes must not crash the interface.
+    start rs alice
+    wait_screen rs "E2E room"
+    keys rs M-1
+    for size in "20 5" "1 1" "45 12" "3 40" "120 35"; do
+        tmux resize-window -t rs -x "${size% *}" -y "${size#* }"
+        sleep 0.7
+        refute "[exit" "$(screen rs)"
+    done
+    keys rs F1
+    tmux resize-window -t rs -x 30 -y 8
+    sleep 0.7
+    tmux resize-window -t rs -x 120 -y 35
+    keys rs Escape
+    wait_screen rs "E2E room"
+    keys rs C-x C-c
+    wait_screen rs "[exit 0]"
+    stop rs
+}
+
+t_hangup() {
+    # Closing the terminal window ends truematrix (and frees the account).
+    start hup alice
+    wait_screen hup "E2E room"
+    stop hup
+    local deadline=$((SECONDS + 10)) out
+    until out=$(tm alice whoami 2>&1); do
+        ((SECONDS < deadline)) || fail "still locked 10 s after the terminal closed: $out"
+        sleep 0.5
+    done
+}
+
+t_revoked() {
+    # This device gets deleted from another session: say so, don't spin.
+    local token dev out
+    token=$(curl -fsS -X POST "$HS/_matrix/client/v3/login" -d '{"type":"m.login.password",
+        "identifier":{"type":"m.id.user","user":"alice"},"password":"pw-alice"}' | jq -r .access_token)
+    out=$(tm alice-2 whoami 2>&1) || fail "$out"
+    dev=$(awk '/^device:/ {print $2}' <<<"$out")
+    curl -sS -X POST -H "Authorization: Bearer $token" "$HS/_matrix/client/v3/delete_devices" \
+        -d "{\"devices\":[\"$dev\"],\"auth\":{\"type\":\"m.login.password\",
+        \"identifier\":{\"type\":\"m.id.user\",\"user\":\"alice\"},\"password\":\"pw-alice\"}}" >/dev/null
+    out=$(timeout 60 env TRUEMATRIX_INSECURE_PASSPHRASE=pp-alice-2 "$BIN" --data-dir "$WORK/alice-2" rooms 2>&1) &&
+        fail "rooms worked on a deleted device: $out"
+    note "$(head -n 3 <<<"$out")"
+    expect "log in again" "$out"
+    start rv alice-2
+    wait_screen rv "log in again" 60
+    stop rv
+}
+
+t_corrupt() {
+    # A damaged local database: a clear error, not a crash.
+    local f out
+    f=$(find "$WORK/alice-3/store" -name '*.sqlite3' | head -n 1)
+    [[ -n $f ]] || fail "no database found under $WORK/alice-3/store: $(ls -R "$WORK/alice-3")"
+    head -c 4096 /dev/urandom >"$f"
+    out=$(timeout 60 env TRUEMATRIX_INSECURE_PASSPHRASE=pp-alice-3 "$BIN" --data-dir "$WORK/alice-3" rooms 2>&1) &&
+        fail "worked with a damaged database: $out"
+    note "$(head -n 3 <<<"$out")"
+    refute "panicked" "$out"
+    expect "truematrix logout" "$out"
+    # ...and logging out still clears the way for a new login.
+    out=$(tm alice-3 logout 2>&1) || fail "logout with a damaged database: $out"
+    out=$(tm alice-3 login "$HS" --method password --user alice --no-open 2>&1) || fail "$out"
+}
+
+t_keyring() {
+    # A real Secret Service (gnome-keyring) on a private session bus.
+    local bus out
+    bus=$(dbus-daemon --session --fork --print-address) || fail "starting a session bus"
+    export DBUS_SESSION_BUS_ADDRESS=$bus
+    echo -n "keyring-pw" | gnome-keyring-daemon --unlock --components=secrets >/dev/null ||
+        fail "starting gnome-keyring"
+    register carol >/dev/null || fail "registering carol"
+    register dave >/dev/null || fail "registering dave"
+    # kr ACCOUNT ARGS...: no passphrase in the environment, no terminal.
+    kr() {
+        local who=$1
+        shift
+        TRUEMATRIX_INSECURE_PASSWORD="pw-$who" "$BIN" --data-dir "$WORK/$who" "$@" </dev/null
+    }
+
+    # A new login with a keyring around: no passphrase at all.
+    out=$(kr carol login "$HS" --method password --user carol --no-open 2>&1) || fail "$out"
+    expect "no passphrase to type" "$out"
+    out=$(kr carol whoami 2>&1) || fail "$out"
+    expect "@carol:localhost" "$out"
+    out=$(kr carol keyring 2>&1) || fail "$out"
+    expect "generated" "$out"
+    out=$(kr carol keyring forget 2>&1) && fail "forgot the only copy of a generated key: $out"
+    expect "no passphrase to fall back to" "$out"
+    # Without the keyring (no session bus), say why instead of prompting.
+    out=$(DBUS_SESSION_BUS_ADDRESS= kr carol whoami 2>&1) && fail "worked without a keyring: $out"
+    expect "isn't available here" "$out"
+
+    # A passphrase account can have its passphrase remembered, then forgotten.
+    out=$(TRUEMATRIX_INSECURE_PASSPHRASE=pp-dave \
+        kr dave login "$HS" --method password --user dave --no-open --no-keyring 2>&1) || fail "$out"
+    out=$(TRUEMATRIX_INSECURE_PASSPHRASE=wrong kr dave keyring remember 2>&1) &&
+        fail "remembered a wrong passphrase: $out"
+    out=$(TRUEMATRIX_INSECURE_PASSPHRASE=pp-dave kr dave keyring remember 2>&1) || fail "$out"
+    out=$(kr dave whoami 2>&1) || fail "the remembered passphrase wasn't used: $out"
+    expect "@dave:localhost" "$out"
+    out=$(kr dave keyring forget 2>&1) || fail "$out"
+    out=$(kr dave whoami 2>&1) && fail "still unlocked by the keyring after forget: $out"
+    out=$(TRUEMATRIX_INSECURE_PASSPHRASE=pp-dave kr dave whoami 2>&1) || fail "$out"
+
+    # Logging out removes the keyring entry.
+    out=$(kr carol logout 2>&1) || fail "$out"
+    [[ ! -e $WORK/carol/keyring ]] || fail "keyring marker left after logout"
+    out=$(kr carol login "$HS" --method password --user carol --no-open 2>&1) || fail "$out"
+    out=$(kr carol whoami 2>&1) || fail "$out"
+    unset DBUS_SESSION_BUS_ADDRESS
+}
+
 t_logout() {
     local out
     out=$(tm bob logout 2>&1) || fail "$out"
@@ -265,7 +390,8 @@ t_logout() {
     true
 }
 
-ALL=(server login lock setup room message refresh tui recover verify logout)
+ALL=(server login lock setup room message refresh tui recover verify
+    passphrase resize hangup revoked corrupt keyring logout)
 
 # ------------------------------------------------------------------- main
 
