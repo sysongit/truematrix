@@ -23,7 +23,7 @@ In the interface (F1 shows this too):
 | C-x b | switch room (type to filter) |
 | M-p, M-n, M-1 … M-0 | previous, next, n-th room |
 | PageUp, PageDown (M-v, C-v) | scroll; C-g jumps back to the newest |
-| M-↑, M-↓ | select a message, then: `r` reply, `e` edit, `d` delete, `+` 👍, `a` other reaction (emoji or `:shortcode:`), `i` details, `s` save attachment, `o` open attachment, `t` thread, Esc done |
+| M-↑, M-↓ | select a message, then: `r` reply, `e` edit, `d` delete, `+` 👍, `a` other reaction (emoji or `:shortcode:`), `i` details, `c` (or `y`, `M-w`) copy its text, `s` save attachment, `o` open attachment, `t` thread, Esc done |
 | C-g | stop replying or editing |
 | C-a C-e C-b C-f M-b M-f | move |
 | C-d C-k C-u C-w M-d C-y C-/ | delete, kill, yank, undo |

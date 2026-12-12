@@ -1092,6 +1092,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("  + / a", "react with 👍 / with another emoji"),
             ("  s / o", "save / open its file"),
             ("  i", "details: sender, time, encryption, who read it"),
+            ("  c, y, M-w", "copy its text"),
             ("  n", "your own name for the sender"),
             ("  Esc", "done"),
         ],

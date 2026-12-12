@@ -169,6 +169,8 @@ impl App {
                 }
             }
             KeyCode::Char('i') => self.show_details(),
+            KeyCode::Char('c') | KeyCode::Char('y') => self.copy_selected(),
+            KeyCode::Char('w') if alt => self.copy_selected(),
             KeyCode::Char('s') => self.save_attachment(),
             KeyCode::Char('t') => self.thread_selected(),
             KeyCode::Char('n') if !ctrl && !alt => {
@@ -481,6 +483,24 @@ impl App {
                 Err(e) => Msg::Status(Level::Error, format!("sending {name}: {e}")),
             });
         });
+    }
+
+    /// Copy the selected message's text (spoilers included, unformatted).
+    fn copy_selected(&mut self) {
+        let Some(ev) = self.selected_event() else {
+            return;
+        };
+        let r = render::event(&ev, &self.own_user);
+        let how = match crate::clipboard::copy(&r.body) {
+            crate::clipboard::Via::Tool(_) => "Copied",
+            crate::clipboard::Via::Terminal => "Copied (through the terminal)",
+        };
+        self.status = Some((
+            super::app::Level::Info,
+            how.into(),
+            std::time::Instant::now(),
+        ));
+        self.clear_selection();
     }
 
     fn show_details(&mut self) {

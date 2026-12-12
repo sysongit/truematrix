@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod account;
+mod clipboard;
 mod commands;
 mod e2ee;
 mod html;
