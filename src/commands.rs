@@ -237,6 +237,41 @@ pub async fn tail(session: &Session, room: &str, history: u16, follow: bool) -> 
     Ok(())
 }
 
+pub async fn export(
+    session: &Session,
+    room: &str,
+    output: Option<&std::path::Path>,
+    opts: crate::export::Options,
+) -> Result<()> {
+    let sync = start_sync(session).await?;
+    let room = find_room(session, room).await?;
+    let me = session
+        .client
+        .user_id()
+        .context("not logged in")?
+        .to_owned();
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let res = crate::export::export(&room, &me, &opts, |n| {
+        if tty {
+            eprint!("\rLoading history… {n} events");
+        }
+    })
+    .await;
+    if tty {
+        eprintln!();
+    }
+    stop_sync(&sync).await;
+    let text = res?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, &text).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("Exported to {}", path.display());
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
 /// Answer the server's identity-change confirmations from the terminal.
 fn terminal_auth() -> UnboundedSender<e2ee::AuthRequest> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

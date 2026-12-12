@@ -328,6 +328,45 @@ impl App {
     }
 
     /// `/label [name]`: for the room on screen.
+    /// `/export`: the room's whole history as markdown, in the downloads
+    /// folder.
+    pub fn export_room(&mut self) {
+        let Some(room) = self.selected.clone().and_then(|r| self.client.get_room(&r)) else {
+            self.error("No room selected");
+            return;
+        };
+        let (tx, me) = (self.tx.clone(), self.own_user.clone());
+        self.info("Exporting…");
+        tokio::spawn(async move {
+            let progress = {
+                let tx = tx.clone();
+                move |n: usize| {
+                    let _ = tx.send(Msg::Status(
+                        Level::Info,
+                        format!("Exporting… {n} events loaded"),
+                    ));
+                }
+            };
+            let opts = crate::export::Options {
+                since: None,
+                events: false,
+            };
+            let res = async {
+                let text = crate::export::export(&room, &me, &opts, progress).await?;
+                let name = crate::export::file_name(&super::app::display_room_name(&room));
+                tokio::task::spawn_blocking(move || {
+                    media::write_new(&media::downloads_dir(), &name, text.as_bytes())
+                })
+                .await?
+            }
+            .await;
+            let _ = tx.send(match res {
+                Ok(path) => Msg::Status(Level::Info, format!("Exported to {}", path.display())),
+                Err(e) => Msg::Status(Level::Error, format!("export: {e:#}")),
+            });
+        });
+    }
+
     pub fn label(&mut self, name: &str) {
         let Some(room) = self.selected.clone() else {
             self.error("No room selected");

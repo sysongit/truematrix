@@ -183,6 +183,11 @@ t_message() {
     out=$(history bob "E2E room" 5)
     expect "hello **bob**" "$out"
     refute "Unable to decrypt" "$out"
+    # Export: decrypted, one "(HH:MM) sender: message" line each.
+    out=$(tm bob export "E2E room" 2>&1) || fail "$out"
+    expect "# E2E room" "$out"
+    grep -qE '^\([0-9]{2}:[0-9]{2}\) alice[^:]*: hello \*\*bob\*\*  $' <<<"$out" ||
+        fail "export line not as expected:"$'\n'"$out"
     tm bob send "E2E room" 'hi alice' >/dev/null 2>&1 || fail "bob's reply"
     out=$(history alice "E2E room" 5)
     expect "hi alice" "$out"

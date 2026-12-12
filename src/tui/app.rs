@@ -1278,6 +1278,10 @@ impl App {
                 self.nick(arg);
                 true
             }
+            "export" => {
+                self.export_room();
+                true
+            }
             "label" => {
                 self.label(arg);
                 true

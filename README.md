@@ -48,6 +48,7 @@ spoilers stay hidden as ▒▒▒ (copy the message to read one). Commands:
 | `/upload path` | send a file (as a reply when replying) |
 | `/nick @user:server [name]` | your own name for someone (`n` on a selected message too) |
 | `/label [name]` | your own name for this room |
+| `/export` | save the room's history as markdown in your downloads: a heading per day, then `(14:32) Jane: message` |
 | `/verify` | verify this device with another of yours |
 | `/verify @user:server` | verify someone else (in your direct messages with them) |
 | `/encryption` | the encryption panel (`C-x e`) |
@@ -91,6 +92,8 @@ truematrix join '#room:example.org'
 truematrix send 'Room name' 'Hello **world**'    # markdown
 truematrix tail '#room:example.org' -n 50        # history, then follow (Ctrl-C)
 truematrix tail '#room:example.org' --no-follow  # history only, for scripts
+truematrix export 'Room name' -o chat.md          # whole history as markdown
+truematrix export 'Room name' --since 2026-12-01  # (to the terminal)
 truematrix encryption               # status
 truematrix encryption setup         # first device: identity + recovery key
 truematrix encryption recover       # new device: verify with the recovery key

@@ -54,6 +54,12 @@ pub const COMMANDS: &[Cmd] = &[
         help: "send a file (as a reply when replying)",
     },
     Cmd {
+        name: "export",
+        aliases: &[],
+        args: "",
+        help: "save this room's history as markdown in your downloads",
+    },
+    Cmd {
         name: "nick",
         aliases: &[],
         args: "<@user:server> [name]",
@@ -202,7 +208,10 @@ mod tests {
         assert_eq!(complete("/up").as_deref(), Some("load "));
         // leave and label share only "l": nothing to add.
         assert_eq!(complete("/l"), None);
-        assert_eq!(complete("/e").as_deref(), Some("ncryption "));
+        // encryption and export share only "e".
+        assert_eq!(complete("/e"), None);
+        assert_eq!(complete("/en").as_deref(), Some("cryption "));
+        assert_eq!(complete("/ex").as_deref(), Some("port "));
         assert_eq!(complete("/upload x"), None);
     }
 }

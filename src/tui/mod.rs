@@ -7,6 +7,7 @@ mod caca;
 mod cmds;
 mod images;
 
+pub use app::display_room_name;
 pub use images::Mode as ImageMode;
 
 #[derive(Clone, Copy, Debug)]

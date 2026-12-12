@@ -7,6 +7,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod e2ee;
+mod export;
 mod html;
 mod keyring;
 mod login;
@@ -117,6 +118,20 @@ enum Command {
         room: String,
         /// The message; markdown is converted to formatted text.
         message: String,
+    },
+    /// Export a room's history as markdown: "(14:32) Jane: message".
+    Export {
+        /// Room ID (!...), alias (#...) or exact name.
+        room: String,
+        /// Write to this file instead of the terminal.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Only from this day on (YYYY-MM-DD).
+        #[arg(long)]
+        since: Option<jiff::civil::Date>,
+        /// Include room events (joins, renames…).
+        #[arg(long)]
+        events: bool,
     },
     /// Print a room's recent messages, then follow new ones.
     Tail {
@@ -428,6 +443,20 @@ async fn run(cli: Cli) -> Result<()> {
                     history,
                     no_follow,
                 } => commands::tail(&session, &room, history, !no_follow).await,
+                Command::Export {
+                    room,
+                    output,
+                    since,
+                    events,
+                } => {
+                    commands::export(
+                        &session,
+                        &room,
+                        output.as_deref(),
+                        export::Options { since, events },
+                    )
+                    .await
+                }
                 Command::ServerInfo { .. }
                 | Command::Login { .. }
                 | Command::Keyring { .. }
