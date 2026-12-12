@@ -171,6 +171,9 @@ pub struct Warning {
     pub text: &'static str,
     /// Could be an impersonation, rather than just a weaker guarantee.
     pub serious: bool,
+    /// Encrypted by a device of another account: what bridges do (they
+    /// encrypt everyone's messages with their bot's device).
+    pub bridge: bool,
 }
 
 /// Only the states that mean "this might not be who it claims to be".
@@ -198,7 +201,15 @@ fn trust_warning(state: &VerificationState) -> Option<Warning> {
             VerificationLevel::MismatchedSender => ("sender could not be authenticated", true),
         },
     };
-    Some(Warning { text, serious })
+    let bridge = matches!(
+        state,
+        VerificationState::Unverified(VerificationLevel::MismatchedSender)
+    );
+    Some(Warning {
+        text,
+        serious,
+        bridge,
+    })
 }
 
 fn utd_reason(cause: Option<UtdCause>) -> &'static str {

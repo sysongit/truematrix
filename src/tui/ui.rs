@@ -437,6 +437,10 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     let height = area.height as usize;
     let me = app.own_user.clone();
     let key = app.view_key();
+    let bridge = key
+        .as_ref()
+        .and_then(|(room, _)| app.networks.get(room))
+        .map(|n| n.color());
     let Some(view) = key.and_then(|k| app.views.get_mut(&k)) else {
         let msg = if app.rooms.is_empty() {
             "No rooms yet. Join one with /join #room:server"
@@ -481,6 +485,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         me: &me,
         in_thread,
         read_own: own_messages_read(&view.items, &me),
+        bridge,
     };
     // Image previews: (bottom-up index of the image's top row, its item).
     let mut placed: Vec<(usize, Arc<TimelineItem>)> = Vec::new();
@@ -569,7 +574,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     if app.modal.is_some() || app.show_help || app.switcher.is_some() {
         return;
     }
-    let x = area.x + (sender_width(width) + 9) as u16;
+    let x = area.x + (sender_width(width) + PREFIX) as u16;
     let lowest = if view.scroll > 0 { start + 1 } else { start };
     for (top, item) in placed {
         let Some(msg) = item
@@ -614,6 +619,11 @@ fn own_messages_read(items: &Vector<Arc<TimelineItem>>, me: &UserId) -> HashSet<
 }
 
 /// Width of the sender column.
+/// Columns left of a message's text besides the sender: "HH:MM " before
+/// it, then the gutter after it: two cells of marks (bridge, trust, sent
+/// and read), the bar and a space.
+const PREFIX: usize = 6 + 4;
+
 fn sender_width(width: usize) -> usize {
     (width / 6).clamp(8, 20)
 }
@@ -634,6 +644,8 @@ struct DrawCtx<'a> {
     in_thread: bool,
     /// Our messages someone has read (see `own_messages_read`).
     read_own: HashSet<String>,
+    /// The network's colour, when the room is bridged.
+    bridge: Option<Color>,
 }
 
 fn item_lines(
@@ -691,9 +703,9 @@ fn item_lines(
                     Slot::Ready(p) => Some(p.size()),
                     _ => None,
                 })
-                .filter(|a| (a.width as usize) + sender_width(width) + 9 <= width)
+                .filter(|a| (a.width as usize) + sender_width(width) + PREFIX <= width)
                 .map_or(0, |a| a.height);
-            return event_lines(&e, grouped, width, selected, image_rows);
+            return event_lines(&e, grouped, width, selected, image_rows, ctx.bridge);
         }
     };
     (lines, None)
@@ -797,6 +809,7 @@ fn event_lines(
     width: usize,
     selected: bool,
     image_rows: u16,
+    bridge: Option<Color>,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let sw = sender_width(width);
     let time = e
@@ -865,37 +878,52 @@ fn event_lines(
         _ => body_style,
     };
     let mut suffix = Vec::new();
-    if let Some(w) = e.warning {
-        if w.serious {
-            suffix.push(Span::styled(
-                format!(" [! {}]", w.text),
-                Style::new().fg(Color::LightRed),
-            ));
-        } else {
-            // Common (history restored from backup) and not alarming: a
-            // faint mark; `i` explains it.
-            suffix.push(Span::styled(" ?", theme::faint()));
-        }
+    // Marks in the gutter, so the text stays clean: where it came from or
+    // how far to trust it, then sent / read. `i` explains them.
+    let trust = e.warning.map(|w| match bridge {
+        // In a bridged room, the bridge encrypting is expected.
+        Some(color) if w.bridge => ("b", Style::new().fg(color)),
+        _ if w.serious => ("!", Style::new().fg(Color::LightRed).bold()),
+        // Common (history restored from backup) and not alarming.
+        _ => ("?", theme::faint()),
+    });
+    if let Some(w) = e
+        .warning
+        .filter(|w| w.serious && !(w.bridge && bridge.is_some()))
+    {
+        suffix.push(Span::styled(
+            format!(" [{}]", w.text),
+            Style::new().fg(Color::LightRed),
+        ));
     }
     if e.edited {
         suffix.push(Span::styled(" (edited)", Style::new().dark_gray()));
     }
-    match e.state {
-        SendState::Sent => match e.read {
-            Some(true) => suffix.push(Span::styled(" ✓✓", Style::new().cyan())),
-            Some(false) => suffix.push(Span::styled(" ✓", Style::new().dark_gray())),
-            None => {}
-        },
-        SendState::Sending => suffix.push(Span::styled(" (sending)", Style::new().dark_gray())),
-        SendState::Failed => {
-            suffix.push(Span::styled(" (failed to send)", Style::new().red().bold()))
+    let read = Style::new().cyan();
+    let unread = Style::new().dark_gray();
+    let state = match (e.state, e.read) {
+        (SendState::Sent, Some(true)) => Some(("✓✓", "✓", read)),
+        (SendState::Sent, Some(false)) => Some((" ✓", "✓", unread)),
+        (SendState::Sent, None) => None,
+        (SendState::Sending, _) => Some((" …", "…", unread)),
+        (SendState::Failed, _) => {
+            suffix.push(Span::styled(" (failed to send)", Style::new().red().bold()));
+            Some((" ✗", "✗", Style::new().red().bold()))
         }
-    }
+    };
+    let marks: Vec<Span<'static>> = match (trust, state) {
+        (None, None) => vec![Span::raw("  ")],
+        (None, Some((two, _, style))) => vec![Span::styled(two, style)],
+        (Some((t, ts)), None) => vec![Span::raw(" "), Span::styled(t, ts)],
+        (Some((t, ts)), Some((_, one, style))) => {
+            vec![Span::styled(t, ts), Span::styled(one, style)]
+        }
+    };
     if body.is_empty() {
         body.push(' ');
     }
 
-    let body_w = width.saturating_sub(6 + sw + 3).max(10);
+    let body_w = width.saturating_sub(PREFIX + sw).max(10);
     let formatted = matches!(e.kind, Kind::Text | Kind::Notice | Kind::Emote)
         .then_some(e.rich.as_ref())
         .flatten();
@@ -910,15 +938,20 @@ fn event_lines(
             .map(|r| vec![Span::styled(r, body_style)])
             .collect(),
     };
-    let label = truncate(&label, sw);
-    let label = format!("{}{}", " ".repeat(sw.saturating_sub(label.width())), label);
+    // A space keeps the name off the marks.
+    let label = truncate(&label, sw - 1);
+    let label = format!(
+        "{}{} ",
+        " ".repeat((sw - 1).saturating_sub(label.width())),
+        label
+    );
     // The selected message gets a bright gutter.
     let (gutter, gutter_style) = if selected {
-        (" ┃ ", Style::new().yellow().bold())
+        ("┃ ", Style::new().yellow().bold())
     } else {
-        (" │ ", Style::new().dark_gray())
+        ("│ ", Style::new().dark_gray())
     };
-    let blank = || Span::raw(" ".repeat(6 + sw));
+    let blank = || Span::raw(" ".repeat(6 + sw + 2));
     let row = |spans: Vec<Span<'static>>| {
         let mut v = vec![blank(), Span::styled(gutter, gutter_style)];
         v.extend(spans);
@@ -929,11 +962,13 @@ fn event_lines(
     let mut first = true;
     let head = |first: &mut bool| -> Vec<Span<'static>> {
         if std::mem::take(first) {
-            vec![
+            let mut v = vec![
                 Span::styled(format!("{time} "), theme::faint()),
                 Span::styled(label.clone(), label_style),
-                Span::styled(gutter, gutter_style),
-            ]
+            ];
+            v.extend(marks.iter().cloned());
+            v.push(Span::styled(gutter, gutter_style));
+            v
         } else {
             vec![blank(), Span::styled(gutter, gutter_style)]
         }
@@ -1102,6 +1137,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Marks left of the bar",
+        &[
+            ("✓ / ✓✓", "your message is sent / someone read it"),
+            ("… / ✗", "sending / failed to send"),
+            ("b", "encrypted by the bridge (normal in bridged rooms)"),
+            ("?", "sender can't be proven (key from backup)"),
+            ("!", "possible impersonation: the reason follows the text"),
+        ],
+    ),
+    (
         "Writing",
         &[
             ("Enter", "send (messages are markdown)"),
@@ -1190,4 +1235,56 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(lines).scroll((app.help_scroll as u16, 0)),
         inner,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{Event, Warning};
+
+    fn ev(warning: Option<Warning>, read: Option<bool>) -> Event {
+        Event {
+            time: None,
+            sender_id: "@instagram_1:x".try_into().unwrap(),
+            sender: "Jane".into(),
+            kind: Kind::Text,
+            body: "hi".into(),
+            edited: false,
+            state: SendState::Sent,
+            warning,
+            reply_to: None,
+            reactions: vec![],
+            seen_by: vec![],
+            thread: None,
+            read,
+            rich: None,
+        }
+    }
+
+    fn first_row(e: &Event, bridge: Option<Color>) -> String {
+        let (lines, _) = event_lines(e, false, 60, false, 0, bridge);
+        lines[0].spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn gutter_marks() {
+        let mismatch = Warning {
+            text: "sender could not be authenticated",
+            serious: true,
+            bridge: true,
+        };
+        // Bridged room: a quiet "b", nothing after the text.
+        let row = first_row(&ev(Some(mismatch), None), Some(Color::Red));
+        assert!(row.ends_with("Jane  b│ hi"), "{row:?}");
+        // Elsewhere the same thing is a warning.
+        let row = first_row(&ev(Some(mismatch), None), None);
+        assert!(
+            row.ends_with("Jane  !│ hi [sender could not be authenticated]"),
+            "{row:?}"
+        );
+        // Read marks moved out of the text.
+        assert!(first_row(&ev(None, Some(true)), None).ends_with("Jane ✓✓│ hi"));
+        assert!(first_row(&ev(None, Some(false)), None).ends_with("Jane  ✓│ hi"));
+        assert!(first_row(&ev(None, None), None).ends_with("Jane   │ hi"));
+    }
 }

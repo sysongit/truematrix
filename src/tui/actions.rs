@@ -610,6 +610,12 @@ impl App {
                     matrix_sdk::deserialized_responses::VerificationState::Verified => {
                         "verified".to_owned()
                     }
+                    matrix_sdk::deserialized_responses::VerificationState::Unverified(
+                        matrix_sdk::deserialized_responses::VerificationLevel::MismatchedSender,
+                    ) => "encrypted by another account's device: in a bridged room, the \
+                          bridge's (bridges encrypt every message they relay with their \
+                          bot's device)"
+                        .to_owned(),
                     matrix_sdk::deserialized_responses::VerificationState::Unverified(l) => {
                         l.to_string()
                     }

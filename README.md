@@ -80,8 +80,10 @@ terminals select text with Shift held down; `--no-mouse` (or
 `TRUEMATRIX_NO_MOUSE=1`) turns it off.
 
 The line above the composer shows who's typing. Under a message: its
-reactions (yours highlighted). Your messages end with ✓ once sent and ✓✓
-once someone has read them; `i` on a message lists who has read up to it.
+reactions (yours highlighted). Marks sit in the gutter, left of the bar,
+so the text stays clean: ✓ once your message is sent and ✓✓ once someone
+has read it (… while sending, ✗ if it failed); `i` on a message lists who
+has read up to it.
 Logs go to `truematrix.log` in the data directory.
 
 Command-line tools, for scripting and debugging:
@@ -112,10 +114,14 @@ verify the device with one you already have (emoji comparison, started from
 either device). Either way the new device becomes trusted by others and
 reads your history from the server-side key backup.
 
-Message markers: `[! …]` means the sender's device or identity can't be
-trusted (possible impersonation); a faint `?` means the key came from the
-backup (`i` on the message says so), so the sender can't be proven, which is
-normal for history restored on a new device.
+Gutter marks for trust: `!` (with the reason after the text) means the
+sender's device or identity can't be trusted (possible impersonation); a
+faint `?` means the key came from the backup (`i` on the message says so),
+so the sender can't be proven, which is normal for history restored on a new
+device; `b`, in the network's colour, means the bridge encrypted it, which
+is how bridges (Instagram, WhatsApp…) work: they encrypt everyone's
+messages with their bot's device. Outside bridged rooms that same case is a
+`!`.
 
 The login session and all local data (`$XDG_DATA_HOME/truematrix`, or
 `--data-dir`) are encrypted. With a system keyring (GNOME Keyring, KWallet,
