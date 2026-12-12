@@ -32,7 +32,10 @@ In the interface (F1 shows this too):
 | C-x e | encryption: set up, recovery key, verify this device |
 | C-x C-c | quit |
 
-Messages are markdown. Commands:
+Messages are markdown. Formatting from others (and yours) is shown: bold,
+italic, underline, strikethrough, code and code blocks, links (with where
+they go when the text says otherwise), headings, quotes, lists, colours;
+spoilers stay hidden as ▒▒▒ (copy the message to read one). Commands:
 
 | Command | |
 |---|---|

@@ -5383,6 +5383,7 @@ dependencies = [
  "ratatui-image",
  "reqwest",
  "rpassword",
+ "ruma-html",
  "serde",
  "serde_json",
  "tokio",

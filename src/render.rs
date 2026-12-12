@@ -63,6 +63,38 @@ pub struct Event {
     /// For our own messages: whether someone else has read them (filled in
     /// by the interface, which sees the whole timeline).
     pub read: Option<bool>,
+    /// The formatted version of a text, notice or emote, when it has one.
+    pub rich: Option<std::sync::Arc<Vec<crate::html::Line>>>,
+}
+
+/// The formatted (HTML) body of a text message, converted; cached, since
+/// the interface renders visible messages at every redraw.
+fn rich(content: &TimelineItemContent) -> Option<std::sync::Arc<Vec<crate::html::Line>>> {
+    use matrix_sdk::ruma::events::room::message::MessageFormat;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    type Lines = Option<Arc<Vec<crate::html::Line>>>;
+    static CACHE: Mutex<Option<HashMap<String, Lines>>> = Mutex::new(None);
+    let formatted = match content.as_message()?.msgtype() {
+        MessageType::Text(t) => t.formatted.as_ref(),
+        MessageType::Notice(t) => t.formatted.as_ref(),
+        MessageType::Emote(t) => t.formatted.as_ref(),
+        _ => None,
+    }?;
+    if formatted.format != MessageFormat::Html {
+        return None;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(hit) = cache.get(&formatted.body) {
+        return hit.clone();
+    }
+    if cache.len() > 5000 {
+        cache.clear();
+    }
+    let lines = crate::html::to_lines(&formatted.body).map(Arc::new);
+    cache.insert(formatted.body.clone(), lines.clone());
+    lines
 }
 
 /// `me`: the logged-in user (for "you reacted", and not listing ourselves).
@@ -77,6 +109,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
     };
     let (kind, body, edited) = content(ev.content(), &sender);
+    let rich = rich(ev.content());
     let warning = ev
         .encryption_info()
         .and_then(|i| trust_warning(&i.verification_state));
@@ -129,6 +162,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         seen_by,
         thread,
         read: None,
+        rich,
     }
 }
 

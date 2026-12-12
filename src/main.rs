@@ -5,6 +5,7 @@
 mod account;
 mod commands;
 mod e2ee;
+mod html;
 mod keyring;
 mod login;
 mod media;

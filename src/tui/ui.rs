@@ -664,7 +664,8 @@ fn item_lines(
         }
         TimelineItemKind::Event(ev) => {
             let mut e = render::event(ev, me);
-            if ev.sender() == me {
+            // Read marks are for messages, not "you joined" and such.
+            if ev.sender() == me && e.kind != Kind::Info {
                 e.read = Some(ctx.read_own.contains(&item.unique_id().0));
             }
             if in_thread {
@@ -693,6 +694,88 @@ fn item_lines(
         }
     };
     (lines, None)
+}
+
+/// Formatted message lines, wrapped to `width`, as styled rows.
+fn rich_rows(
+    lines: &[crate::html::Line],
+    lead: Option<String>,
+    width: usize,
+    base: Style,
+) -> Vec<Vec<Span<'static>>> {
+    use crate::html::Fmt;
+    let mut rows = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let mut spans: Vec<(String, Fmt)> = Vec::new();
+        if n == 0
+            && let Some(l) = &lead
+        {
+            spans.push((l.clone(), Fmt::default()));
+        }
+        for (text, fmt) in &line.spans {
+            // Spoilers: hidden behind shading of the same width.
+            let text = if fmt.spoiler {
+                "▒".repeat(text.width())
+            } else {
+                text.clone()
+            };
+            spans.push((text, *fmt));
+        }
+        let first = line.first.as_ref().unwrap_or(&line.prefix);
+        let indent = |p: &[(String, Fmt)]| p.iter().map(|(t, _)| t.width()).sum::<usize>();
+        let pw = indent(first).max(indent(&line.prefix));
+        let wrapped = if spans.iter().all(|(t, _)| t.is_empty()) {
+            vec![Vec::new()]
+        } else {
+            super::wrap::wrap_styled(&spans, width.saturating_sub(pw).max(4))
+        };
+        for (i, row) in wrapped.into_iter().enumerate() {
+            let prefix = if i == 0 { first } else { &line.prefix };
+            let mut out: Vec<Span<'static>> = prefix
+                .iter()
+                .map(|(t, f)| Span::styled(t.clone(), fmt_style(*f, base)))
+                .collect();
+            out.extend(
+                row.into_iter()
+                    .map(|(t, f)| Span::styled(t, fmt_style(f, base))),
+            );
+            rows.push(out);
+        }
+    }
+    rows
+}
+
+fn fmt_style(f: crate::html::Fmt, base: Style) -> Style {
+    use ratatui::style::Modifier;
+    if f.faint {
+        return theme::faint();
+    }
+    let mut s = base;
+    if f.bold {
+        s = s.add_modifier(Modifier::BOLD);
+    }
+    if f.italic {
+        s = s.add_modifier(Modifier::ITALIC);
+    }
+    if f.underline || f.heading {
+        s = s.add_modifier(Modifier::UNDERLINED);
+    }
+    if f.strike {
+        s = s.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if let Some([r, g, b]) = f.color {
+        s = s.fg(Color::Rgb(r, g, b));
+    }
+    if f.code {
+        s = s.fg(Color::Indexed(216)).bg(Color::Indexed(236));
+    }
+    if f.link {
+        s = s.fg(Color::LightBlue).add_modifier(Modifier::UNDERLINED);
+    }
+    if f.spoiler {
+        s = s.fg(Color::DarkGray);
+    }
+    s
 }
 
 fn divider(label: &str, width: usize, style: Style) -> Line<'static> {
@@ -810,7 +893,20 @@ fn event_lines(
     }
 
     let body_w = width.saturating_sub(6 + sw + 3).max(10);
-    let wrapped = wrap(&body, body_w);
+    let formatted = matches!(e.kind, Kind::Text | Kind::Notice | Kind::Emote)
+        .then_some(e.rich.as_ref())
+        .flatten();
+    let wrapped: Vec<Vec<Span<'static>>> = match formatted {
+        Some(rich) => {
+            // An emote starts with the sender, like its plain form.
+            let lead = (e.kind == Kind::Emote).then(|| format!("{} ", e.sender));
+            rich_rows(rich, lead, body_w, body_style)
+        }
+        None => wrap(&body, body_w)
+            .into_iter()
+            .map(|r| vec![Span::styled(r, body_style)])
+            .collect(),
+    };
     let label = truncate(&label, sw);
     let label = format!("{}{}", " ".repeat(sw.saturating_sub(label.width())), label);
     // The selected message gets a bright gutter.
@@ -850,10 +946,10 @@ fn event_lines(
     let suffix_w: usize = suffix.iter().map(|s| s.width()).sum();
     let suffix_fits = wrapped
         .last()
-        .is_some_and(|r| r.width() + suffix_w <= body_w);
-    for (i, text) in wrapped.into_iter().enumerate() {
+        .is_some_and(|r| r.iter().map(Span::width).sum::<usize>() + suffix_w <= body_w);
+    for (i, row) in wrapped.into_iter().enumerate() {
         let mut spans = head(&mut first);
-        spans.push(Span::styled(text, body_style));
+        spans.extend(row);
         if i == n - 1 && suffix_fits {
             spans.extend(suffix.iter().cloned());
         }
