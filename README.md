@@ -35,7 +35,15 @@ In the interface (F1 shows this too):
 Messages are markdown. Formatting from others (and yours) is shown: bold,
 italic, underline, strikethrough, code and code blocks, links (with where
 they go when the text says otherwise), headings, quotes, lists, colours;
-spoilers stay hidden as ▒▒▒ (copy the message to read one). Commands:
+spoilers stay hidden as ▒▒▒ (copy the message to read one).
+
+Emoji: type `:` and a couple of letters of a shortcode (`:ta`) and matching
+emoji pop up; ↑ ↓ to choose, Tab or Enter to put it in, Esc to close. A
+whole `:shortcode:` turns into its emoji as you type the closing colon.
+Shortcodes are GitHub's, as on Slack and Element (`:+1:`, `:tada:`,
+`:joy:`…).
+
+Commands:
 
 | Command | |
 |---|---|

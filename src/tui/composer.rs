@@ -104,6 +104,20 @@ impl Composer {
         self.reset_chains();
     }
 
+    /// The text before the cursor.
+    pub fn before_cursor(&self) -> &[char] {
+        &self.text[..self.cursor]
+    }
+
+    /// Replace the text from `start` to the cursor (one undo step).
+    pub fn replace_before_cursor(&mut self, start: usize, s: &str) {
+        self.snapshot();
+        let start = start.min(self.cursor);
+        self.text.splice(start..self.cursor, s.chars());
+        self.cursor = start + s.chars().count();
+        self.reset_chains();
+    }
+
     // ---- movement ----
 
     pub fn left(&mut self) {

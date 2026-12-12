@@ -246,9 +246,12 @@ t_tui() {
     type_text bob "E2E room"
     keys bob Enter
     wait_screen bob "after the token expired"
-    type_text bob "typed in the interface"
+    # The emoji picker: ":tad" offers 🎉, Tab puts it in.
+    type_text bob "typed in the interface :tad"
+    wait_screen bob ":tada:"
+    keys bob Tab
     keys bob Enter
-    wait_screen bob "typed in the interface"
+    wait_screen bob "typed in the interface 🎉"
     local out
     out=$(history alice "E2E room" 5)
     expect "typed in the interface" "$out"

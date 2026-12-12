@@ -16,6 +16,7 @@ pub struct Options {
     pub mouse: bool,
 }
 mod composer;
+mod emoji;
 mod modal;
 mod ui;
 mod wrap;

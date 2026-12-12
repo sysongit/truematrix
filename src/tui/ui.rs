@@ -147,6 +147,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     draw_status(f, app, status);
+    if let Some(p) = app.emoji_picker() {
+        // Under the colon (the query is ASCII: one column a character).
+        let col = cursor
+            .1
+            .saturating_sub(app.composer.before_cursor().len() - p.colon);
+        let space = Rect::new(right.x, header.y + 1, right.width, rule.y - header.y - 1);
+        draw_emoji_picker(f, space, col, &p.found, p.selected);
+    }
     if app.switcher.is_some() {
         draw_switcher(f, app, right);
     }
@@ -1060,6 +1068,54 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     )
 }
 
+/// Matching emoji, in a box whose bottom sits on `area`'s, from column `col`.
+fn draw_emoji_picker(f: &mut Frame, area: Rect, col: usize, found: &[(&str, &str)], sel: usize) {
+    let rows: Vec<String> = found
+        .iter()
+        .map(|(code, e)| format!(" {e} :{code}: "))
+        .collect();
+    let title = " Tab inserts · Esc ";
+    let w = rows
+        .iter()
+        .map(|r| r.width())
+        .chain([title.width()])
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let h = (found.len() + 2).min(area.height as usize);
+    if h < 3 || area.width < 12 {
+        return;
+    }
+    let w = w.min(area.width as usize);
+    let x = area.x + col.min(area.width as usize - w) as u16;
+    let popup = Rect::new(x, area.bottom() - h as u16, w as u16, h as u16);
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::faint())
+        .title(Span::styled(title, theme::faint()));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    // Keep the selection in view when the box is short.
+    let shown = inner.height as usize;
+    let first = sel.saturating_sub(shown.saturating_sub(1));
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(shown)
+        .map(|(i, r)| {
+            let line = Line::raw(truncate(r, inner.width as usize));
+            if i == sel {
+                line.style(Style::new().reversed())
+            } else {
+                line
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_switcher(f: &mut Frame, app: &App, area: Rect) {
     let Some(sw) = &app.switcher else { return };
     let matches = app.switcher_matches();
@@ -1153,6 +1209,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("M-Enter, C-j", "new line"),
             ("↑ / ↓", "lines, then your sent messages"),
             ("Tab", "complete a /command"),
+            (
+                ":ta",
+                "pick an emoji (↑ ↓, Tab or Enter; :tada: + the colon converts)",
+            ),
             ("C-x C-f", "send a file"),
             ("C-a C-e C-b C-f M-b M-f", "move (emacs keys)"),
             ("C-d C-k C-u C-w M-d C-y", "delete, kill, yank"),

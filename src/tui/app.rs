@@ -200,6 +200,10 @@ pub struct App {
     /// A C-x was typed; waiting for the second key.
     pub prefix: bool,
     pub switcher: Option<Switcher>,
+    /// Emoji picker: the query the selection belongs to, and the selection.
+    pub emoji_sel: (String, usize),
+    /// A query the picker was closed for (Esc), until it changes.
+    emoji_dismissed: Option<String>,
     pub show_help: bool,
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
@@ -250,6 +254,8 @@ impl App {
             status: None,
             prefix: false,
             switcher: None,
+            emoji_sel: (String::new(), 0),
+            emoji_dismissed: None,
             show_help: false,
             modal: None,
             e2ee: None,
@@ -1030,6 +1036,9 @@ impl App {
         if self.selecting() && self.on_selection_key(k) {
             return;
         }
+        if self.on_emoji_key(k) {
+            return;
+        }
 
         match k.code {
             // ---- global ----
@@ -1095,10 +1104,88 @@ impl App {
                 None if self.composer.text().starts_with('/') => {}
                 None => self.composer.insert_str("    "),
             },
-            KeyCode::Char(c) if !ctrl && !alt => self.composer.insert_char(c),
+            KeyCode::Char(c) if !ctrl && !alt => self.type_char(c),
             _ => {}
         }
         self.typing_notice();
+    }
+
+    /// A typed character; a closing colon turns `:shortcode:` into its emoji.
+    fn type_char(&mut self, c: char) {
+        if c == ':'
+            && let Some((colon, q)) = super::emoji::query(self.composer.before_cursor())
+            && let Some(e) = super::emoji::exact(&q)
+        {
+            self.composer.replace_before_cursor(colon, e);
+            return;
+        }
+        self.composer.insert_char(c);
+    }
+
+    /// The emoji picker, when a `:query` is being typed and has matches.
+    pub fn emoji_picker(&self) -> Option<super::emoji::Picker> {
+        if self.modal.is_some() || self.switcher.is_some() || self.selecting() {
+            return None;
+        }
+        let (colon, q) = super::emoji::query(self.composer.before_cursor())?;
+        if self.emoji_dismissed.as_ref() == Some(&q) {
+            return None;
+        }
+        let found = super::emoji::search(&q);
+        if found.is_empty() {
+            return None;
+        }
+        let sel = if self.emoji_sel.0 == q {
+            self.emoji_sel.1.min(found.len() - 1)
+        } else {
+            0
+        };
+        Some(super::emoji::Picker {
+            colon,
+            query: q,
+            found,
+            selected: sel,
+        })
+    }
+
+    /// Keys while the emoji picker is open; false for the others.
+    fn on_emoji_key(&mut self, k: KeyEvent) -> bool {
+        let Some(super::emoji::Picker {
+            colon,
+            query: q,
+            found,
+            selected: sel,
+        }) = self.emoji_picker()
+        else {
+            return false;
+        };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let plain = !k
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let last = found.len() - 1;
+        let sel = match k.code {
+            KeyCode::Tab | KeyCode::Enter if plain && !ctrl => {
+                self.composer.replace_before_cursor(colon, found[sel].1);
+                self.typing_notice();
+                return true;
+            }
+            KeyCode::Up | KeyCode::BackTab => sel.checked_sub(1).unwrap_or(last),
+            KeyCode::Char('p') if ctrl => sel.checked_sub(1).unwrap_or(last),
+            KeyCode::Down => (sel + 1) % found.len(),
+            KeyCode::Char('n') if ctrl => (sel + 1) % found.len(),
+            KeyCode::Esc => {
+                self.emoji_dismissed = Some(q);
+                return true;
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.emoji_dismissed = Some(q);
+                return true;
+            }
+            _ => return false,
+        };
+        self.emoji_sel = (q, sel);
+        true
     }
 
     fn composer_up(&mut self) {
