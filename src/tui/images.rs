@@ -33,8 +33,14 @@ const MAX_CACHED: usize = 200;
 /// How to show images, from `--images`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
-    /// The terminal's graphics protocol if it has one, else half blocks.
+    /// Character art if img2txt (libcaca) is installed, else the terminal's
+    /// graphics, else half blocks.
     Auto,
+    /// Coloured character art drawn by img2txt (libcaca).
+    Caca,
+    /// The terminal's graphics protocol (kitty, sixel, iTerm2) if it has one,
+    /// else half blocks.
+    Graphics,
     /// Unicode half blocks (works everywhere, low resolution).
     Halfblocks,
     /// No previews.
@@ -43,12 +49,41 @@ pub enum Mode {
 
 pub enum Slot {
     Loading,
-    Ready(Box<Protocol>),
+    Ready(Preview),
     Failed,
 }
 
+pub enum Preview {
+    /// Encoded for the terminal's graphics protocol.
+    Graphics(Box<Protocol>),
+    /// Character art.
+    Text(Vec<ratatui::text::Line<'static>>),
+}
+
+impl Preview {
+    /// Size in cells.
+    pub fn size(&self) -> Size {
+        match self {
+            Preview::Graphics(p) => {
+                let a = p.size();
+                Size::new(a.width, a.height)
+            }
+            Preview::Text(lines) => Size::new(
+                lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16,
+                lines.len() as u16,
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Renderer {
+    Graphics(Picker),
+    Caca,
+}
+
 pub struct Images {
-    picker: Option<Picker>,
+    renderer: Option<Renderer>,
     slots: HashMap<String, Slot>,
     order: Vec<String>,
     wanted: Vec<(String, MessageType)>,
@@ -58,22 +93,36 @@ impl Images {
     /// Must run after entering the alternate screen and before reading
     /// terminal events: it asks the terminal what it supports.
     pub fn new(mode: Mode) -> Self {
-        let picker = match mode {
-            Mode::Off => None,
-            Mode::Halfblocks => Some(Picker::halfblocks()),
-            Mode::Auto => Some(match Picker::from_query_stdio() {
+        let graphics = || {
+            Renderer::Graphics(match Picker::from_query_stdio() {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::info!("terminal graphics detection failed: {e}");
                     Picker::halfblocks()
                 }
-            }),
+            })
         };
-        if let Some(p) = &picker {
-            tracing::info!("image previews: {:?}", p.protocol_type());
+        let renderer = match mode {
+            Mode::Off => None,
+            Mode::Halfblocks => Some(Renderer::Graphics(Picker::halfblocks())),
+            Mode::Graphics => Some(graphics()),
+            Mode::Caca if super::caca::has("img2txt") => Some(Renderer::Caca),
+            Mode::Caca => {
+                tracing::warn!("img2txt (libcaca) isn't installed; using the terminal's graphics");
+                Some(graphics())
+            }
+            Mode::Auto if super::caca::has("img2txt") => Some(Renderer::Caca),
+            Mode::Auto => Some(graphics()),
+        };
+        match &renderer {
+            Some(Renderer::Graphics(p)) => {
+                tracing::info!("image previews: {:?}", p.protocol_type())
+            }
+            Some(Renderer::Caca) => tracing::info!("image previews: img2txt"),
+            None => {}
         }
         Self {
-            picker,
+            renderer,
             slots: HashMap::new(),
             order: Vec::new(),
             wanted: Vec::new(),
@@ -82,7 +131,7 @@ impl Images {
 
     /// The preview for this message, asking for it if it isn't known yet.
     pub fn get_or_want(&mut self, msg: &MessageType) -> Option<&Slot> {
-        self.picker.as_ref()?;
+        self.renderer.as_ref()?;
         let key = key(msg)?;
         if !self.slots.contains_key(&key) {
             self.slots.insert(key.clone(), Slot::Loading);
@@ -92,9 +141,9 @@ impl Images {
         self.slots.get(&key)
     }
 
-    pub fn loaded(&mut self, key: String, res: Result<Protocol, String>) {
+    pub fn loaded(&mut self, key: String, res: Result<Preview, String>) {
         let slot = match res {
-            Ok(p) => Slot::Ready(Box::new(p)),
+            Ok(p) => Slot::Ready(p),
             Err(e) => {
                 tracing::info!("image preview failed: {e}");
                 Slot::Failed
@@ -112,11 +161,13 @@ impl Images {
 
     /// Start fetching what the last draw asked for.
     pub fn spawn_loads(&mut self, client: &Client, tx: &UnboundedSender<Msg>) {
-        let Some(picker) = &self.picker else { return };
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
         for (key, msg) in self.wanted.drain(..) {
-            let (client, tx, picker) = (client.clone(), tx.clone(), picker.clone());
+            let (client, tx, renderer) = (client.clone(), tx.clone(), renderer.clone());
             tokio::spawn(async move {
-                let res = load(&client, &msg, picker)
+                let res = load(&client, &msg, renderer)
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(Msg::ImageLoaded { key, res });
@@ -127,7 +178,7 @@ impl Images {
 
 impl Images {
     /// The ready preview for an image message, if any.
-    pub fn ready(&self, msg: &MessageType) -> Option<&Protocol> {
+    pub fn ready(&self, msg: &MessageType) -> Option<&Preview> {
         match self.slots.get(&key(msg)?)? {
             Slot::Ready(p) => Some(p),
             _ => None,
@@ -146,13 +197,21 @@ fn key(msg: &MessageType) -> Option<String> {
     })
 }
 
-async fn load(client: &Client, msg: &MessageType, picker: Picker) -> Result<Protocol> {
+async fn load(client: &Client, msg: &MessageType, renderer: Renderer) -> Result<Preview> {
     let bytes = fetch(client, msg).await?;
     tokio::task::spawn_blocking(move || {
         let img = crate::media::decode_image(&bytes)?;
-        picker
-            .new_protocol(img, Size::new(MAX_COLS, MAX_ROWS), Resize::Fit(None))
-            .context("encoding for the terminal")
+        match renderer {
+            Renderer::Graphics(picker) => picker
+                .new_protocol(img, Size::new(MAX_COLS, MAX_ROWS), Resize::Fit(None))
+                .map(|p| Preview::Graphics(Box::new(p)))
+                .context("encoding for the terminal"),
+            Renderer::Caca => {
+                let (cols, rows) =
+                    super::caca::cells(img.width(), img.height(), MAX_COLS, MAX_ROWS);
+                super::caca::render(&img, cols, rows).map(Preview::Text)
+            }
+        }
     })
     .await?
 }

@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod bridges;
+mod caca;
 mod cmds;
 mod images;
 
@@ -79,6 +80,7 @@ pub async fn run(session: Session, opts: Options) -> Result<()> {
     let images = images::Images::new(opts.images);
     let bridge_check = bridges::spawn(client.clone(), tx.clone());
     let mut app = App::new(client, tx, images, filter_tx, bridge_check);
+    app.mouse = opts.mouse;
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
     sync::stop_sync(&sync).await;
@@ -280,28 +282,39 @@ impl Term {
             restore_terminal();
             previous(info);
         }));
-        enable_raw_mode()?;
-        let mut out = stdout();
-        execute!(
-            out,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableFocusChange
-        )?;
-        if mouse {
-            execute!(out, EnableMouseCapture)?;
-            MOUSE.store(true, Ordering::SeqCst);
-        }
-        if matches!(supports_keyboard_enhancement(), Ok(true)) {
-            execute!(
-                out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
-            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
-        }
+        enter_screen(mouse)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         Ok(Self { terminal })
     }
+}
+
+/// Put the terminal in the interface's mode (raw, alternate screen…).
+pub(super) fn enter_screen(mouse: bool) -> Result<()> {
+    enable_raw_mode()?;
+    let mut out = stdout();
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    if mouse {
+        execute!(out, EnableMouseCapture)?;
+        MOUSE.store(true, Ordering::SeqCst);
+    }
+    if matches!(supports_keyboard_enhancement(), Ok(true)) {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Give the terminal back as it was (for another program, or at exit).
+pub(super) fn leave_screen() {
+    restore_terminal();
 }
 
 impl Drop for Term {

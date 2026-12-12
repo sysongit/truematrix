@@ -118,9 +118,11 @@ pub enum Msg {
     AppendInfo(String),
     /// A downloaded attachment, ready to hand to its application.
     OpenFile(std::path::PathBuf),
+    /// An image ready for cacaview (removed after viewing).
+    ViewImage(super::caca::TempFile),
     ImageLoaded {
         key: String,
-        res: Result<ratatui_image::protocol::Protocol, String>,
+        res: Result<super::images::Preview, String>,
     },
 }
 
@@ -202,6 +204,10 @@ pub struct App {
     pub modal: Option<Modal>,
     pub e2ee: Option<e2ee::Status>,
     pub compose: Compose,
+    /// An image to show in cacaview, which takes over the terminal.
+    pub view_external: Option<super::caca::TempFile>,
+    /// Whether the mouse is captured (to restore it after cacaview).
+    pub mouse: bool,
     /// Where things were last drawn, for the mouse.
     pub hit: std::cell::RefCell<HitMap>,
     pub help_scroll: usize,
@@ -249,6 +255,8 @@ impl App {
             e2ee: None,
             compose: Compose::New,
             hit: Default::default(),
+            view_external: None,
+            mouse: false,
             help_scroll: 0,
             images,
             last_typing: None,
@@ -300,6 +308,29 @@ impl App {
                         dirty = true;
                     }
                 }
+            }
+            if let Some(file) = self.view_external.take() {
+                // cacaview needs the terminal, and its keys: stop reading
+                // events (crossterm would take them), hand it over, take it
+                // back, redraw everything.
+                drop(events);
+                super::leave_screen();
+                let status = tokio::task::block_in_place(|| {
+                    let mut cmd = std::process::Command::new("cacaview");
+                    cmd.arg(&file.0);
+                    if std::env::var_os("CACA_DRIVER").is_none() {
+                        cmd.env("CACA_DRIVER", "ncurses");
+                    }
+                    cmd.status()
+                });
+                drop(file);
+                super::enter_screen(self.mouse)?;
+                terminal.clear()?;
+                events = EventStream::new();
+                if let Err(e) = status {
+                    self.error(format!("running cacaview: {e}"));
+                }
+                dirty = true;
             }
             if self.quit {
                 return Ok(());
@@ -414,6 +445,10 @@ impl App {
             }
             Msg::SelectRoom(id) => self.select(id),
             Msg::OpenFile(path) => self.on_open_file(path),
+            Msg::ViewImage(file) => {
+                self.status = None;
+                self.view_external = Some(file);
+            }
             Msg::ImageLoaded { key, res } => self.images.loaded(key, res),
             Msg::Spaces(spaces) => self.on_spaces(spaces),
             Msg::Redraw => {}

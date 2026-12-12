@@ -55,10 +55,13 @@ spoilers stay hidden as ▒▒▒ (copy the message to read one). Commands:
 
 Attachments: `s` saves to your downloads folder (never overwriting), `o`
 opens with the default application (asking first for file types that can
-run programs). Images get an inline preview: kitty, sixel and iTerm2
-graphics when the terminal supports them, coloured half blocks otherwise;
-`--images halfblocks` or `--images off` (or `TRUEMATRIX_IMAGES`) change
-that. Inside tmux, graphics need `set -g allow-passthrough on`.
+run programs). Images get an inline preview: coloured character art from
+libcaca's `img2txt` when it's installed; otherwise kitty, sixel or iTerm2
+graphics when the terminal supports them, coloured half blocks if not.
+`--images caca|graphics|halfblocks|off` (or `TRUEMATRIX_IMAGES`) picks one.
+Inside tmux, graphics need `set -g allow-passthrough on`. `v` on an image
+shows it full screen in libcaca's `cacaview` (in the terminal; set
+`CACA_DRIVER=x11` for a window); quit it with `q` to come back.
 
 Threads: replies in a thread stay out of the room's timeline; the message
 that started it shows the number of replies and the latest one. `t` on a

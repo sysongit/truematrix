@@ -170,6 +170,7 @@ impl App {
             }
             KeyCode::Char('i') => self.show_details(),
             KeyCode::Char('c') | KeyCode::Char('y') => self.copy_selected(),
+            KeyCode::Char('v') => self.view_image(),
             KeyCode::Char('w') if alt => self.copy_selected(),
             KeyCode::Char('s') => self.save_attachment(),
             KeyCode::Char('t') => self.thread_selected(),
@@ -364,6 +365,38 @@ impl App {
                 None
             }
         }
+    }
+
+    /// `v`: show the selected image full screen in cacaview.
+    fn view_image(&mut self) {
+        let Some((msg, name)) = self.selected_attachment() else {
+            return;
+        };
+        if !matches!(msg, MessageType::Image(_)) {
+            self.error("Not an image");
+            return;
+        }
+        if !super::caca::has("cacaview") {
+            self.error("cacaview isn't installed (it comes with libcaca)");
+            return;
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        self.info(format!("Downloading {name}…"));
+        tokio::spawn(async move {
+            let res = async {
+                let data = media::download(&client, &msg).await?;
+                tokio::task::spawn_blocking(move || {
+                    let img = media::decode_image(&data)?;
+                    super::caca::write_bmp(&img)
+                })
+                .await?
+            }
+            .await;
+            let _ = tx.send(match res {
+                Ok(file) => Msg::ViewImage(file),
+                Err(e) => Msg::Status(Level::Error, format!("viewing: {e:#}")),
+            });
+        });
     }
 
     /// `s`: save the attachment to the downloads directory.

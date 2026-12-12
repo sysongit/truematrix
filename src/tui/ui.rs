@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use super::images::{Images, Slot};
+use super::images::{Images, Preview, Slot};
 
 use matrix_sdk_ui::eyeball_im::Vector;
 
@@ -589,7 +589,10 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let y = area.y + (pad + (end - 1 - top)) as u16;
         let rect = Rect::new(x, y, size.width, size.height);
-        f.render_widget(ratatui_image::Image::new(proto), rect);
+        match proto {
+            Preview::Graphics(p) => f.render_widget(ratatui_image::Image::new(p), rect),
+            Preview::Text(lines) => f.render_widget(Paragraph::new(lines.clone()), rect),
+        }
     }
 }
 
@@ -1093,6 +1096,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("  s / o", "save / open its file"),
             ("  i", "details: sender, time, encryption, who read it"),
             ("  c, y, M-w", "copy its text"),
+            ("  v", "view an image full screen (cacaview)"),
             ("  n", "your own name for the sender"),
             ("  Esc", "done"),
         ],
