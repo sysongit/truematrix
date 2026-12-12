@@ -164,6 +164,8 @@ pub async fn tail(session: &Session, room: &str, history: u16, follow: bool) -> 
     let sync = start_sync(session).await?;
     let room = find_room(session, room).await?;
     let timeline = room.timeline().await.context("opening timeline")?;
+    // Senders' names for older messages come from the member list.
+    timeline.fetch_members().await;
     if history > 0 {
         timeline
             .paginate_backwards(history)

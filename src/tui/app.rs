@@ -701,6 +701,7 @@ impl App {
                     }
                 };
                 let (items, mut stream) = timeline.subscribe().await;
+                spawn_fetch_members(&timeline);
                 let _ = tx.send(Msg::TimelineReady {
                     key: vkey.clone(),
                     timeline,
@@ -743,6 +744,7 @@ impl App {
                 }
             };
             let (items, mut stream) = timeline.subscribe().await;
+            spawn_fetch_members(&timeline);
             let _ = tx.send(Msg::TimelineReady {
                 key: vkey.clone(),
                 timeline,
@@ -1379,4 +1381,13 @@ pub fn display_room_name(room: &matrix_sdk::Room) -> String {
         Some(n) => sanitize::line(&n.to_string()),
         None => room.room_id().to_string(),
     }
+}
+
+/// Load the room's member list in the background. With lazy loading, senders
+/// of older messages (fetched by scrolling up) have no profile until then,
+/// and show as their user ID; bridged users often have no name except their
+/// per-room one, which only the member list carries.
+fn spawn_fetch_members(timeline: &Arc<matrix_sdk_ui::timeline::Timeline>) {
+    let timeline = timeline.clone();
+    tokio::spawn(async move { timeline.fetch_members().await });
 }

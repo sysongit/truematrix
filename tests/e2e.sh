@@ -188,6 +188,29 @@ t_message() {
     expect "hi alice" "$out"
 }
 
+t_names() {
+    # A bridged user (like Instagram's) with no name of its own, only a
+    # per-room one, whose messages have scrolled out of the first sync.
+    local ghost gid="@instagram_42:localhost" room out
+    ghost=$(register instagram_42)
+    api "$ghost" PUT "/profile/$gid/displayname" '{"displayname":""}' >/dev/null
+    room=$(api "$ALICE_TOKEN" POST /createRoom '{"name":"Bridged","preset":"private_chat",
+        "invite":["@bob:localhost","'"$gid"'"]}' | jq -r .room_id)
+    api "$ghost" POST "/rooms/$room/join" '{}' >/dev/null
+    api "$ghost" PUT "/rooms/$room/state/m.room.member/$gid" \
+        '{"membership":"join","displayname":"Jane (IG)"}' >/dev/null
+    api "$ghost" PUT "/rooms/$room/send/m.room.message/g1" \
+        '{"msgtype":"m.text","body":"hello from instagram"}' >/dev/null
+    for i in $(seq 1 30); do
+        api "$ALICE_TOKEN" PUT "/rooms/$room/send/m.room.message/f$i" \
+            "{\"msgtype\":\"m.text\",\"body\":\"filler $i\"}" >/dev/null
+    done
+    tm bob join "$room" >/dev/null 2>&1 || fail "bob joining Bridged"
+    out=$(history bob Bridged 40)
+    expect "<Jane (IG)> hello from instagram" "$out"
+    expect "Jane (IG) accepted the invite" "$out"
+}
+
 t_refresh() {
     # The test server's access tokens last 20 s: an old session must refresh.
     note "waiting 25 s for the access tokens to expire"
@@ -390,7 +413,7 @@ t_logout() {
     true
 }
 
-ALL=(server login lock setup room message refresh tui recover verify
+ALL=(server login lock setup room message names refresh tui recover verify
     passphrase resize hangup revoked corrupt keyring logout)
 
 # ------------------------------------------------------------------- main

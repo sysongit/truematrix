@@ -108,7 +108,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
         Some(EventSendState::NotSentYet { .. }) => SendState::Sending,
         Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
     };
-    let (kind, body, edited) = content(ev.content(), &sender);
+    let (kind, body, edited) = content(ev.content(), &sender, ev.sender());
     let rich = rich(ev.content());
     let warning = ev
         .encryption_info()
@@ -116,7 +116,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
     let reply_to = ev.content().in_reply_to().map(|r| match r.event {
         TimelineDetails::Ready(e) => {
             let who = profile_name(&e.sender_profile, &e.sender);
-            let (_, body, _) = content(&e.content, &who);
+            let (_, body, _) = content(&e.content, &who, &e.sender);
             (who, body.lines().next().unwrap_or("").to_owned())
         }
         TimelineDetails::Error(_) => (String::new(), "(message not found)".into()),
@@ -135,7 +135,7 @@ pub fn event(ev: &EventTimelineItem, me: &UserId) -> Event {
             let latest = match &t.latest_event {
                 TimelineDetails::Ready(e) => {
                     let who = profile_name(&e.sender_profile, &e.sender);
-                    let (_, body, _) = content(&e.content, &who);
+                    let (_, body, _) = content(&e.content, &who, &e.sender);
                     Some((who, body.lines().next().unwrap_or("").to_owned()))
                 }
                 _ => None,
@@ -246,7 +246,12 @@ fn profile_name(profile: &TimelineDetails<Profile>, user: &UserId) -> String {
     }
 }
 
-fn content(content: &TimelineItemContent, sender: &str) -> (Kind, String, bool) {
+/// `sender`: the sender's name, `sender_id` their ID.
+fn content(
+    content: &TimelineItemContent,
+    sender: &str,
+    sender_id: &UserId,
+) -> (Kind, String, bool) {
     match content {
         TimelineItemContent::MsgLike(ml) => match &ml.kind {
             MsgLikeKind::Message(m) => {
@@ -281,7 +286,15 @@ fn content(content: &TimelineItemContent, sender: &str) -> (Kind, String, bool) 
                 .display_name()
                 .map(|n| sanitize::line(&n))
                 .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| m.user_id().to_string());
+                // "X accepted the invite" carries no name: the sender's
+                // current one is theirs (bridged users often have no other).
+                .unwrap_or_else(|| {
+                    if m.user_id() == sender_id {
+                        sender.to_owned()
+                    } else {
+                        m.user_id().to_string()
+                    }
+                });
             let text = match m.change() {
                 Some(MembershipChange::Joined) => format!("{who} joined"),
                 Some(MembershipChange::Left) => format!("{who} left"),
