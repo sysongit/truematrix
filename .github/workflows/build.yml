@@ -1,0 +1,78 @@
+# Builds the static executable on every push (and pull request) and keeps it
+# as a downloadable artifact of the run.
+#
+# The build runs in the same image as ./dev (Alpine, musl: one static
+# binary). GitHub's own actions (checkout, cache, upload) can't run inside
+# Alpine containers, so they run on the Ubuntu runner and only the build
+# goes through `docker run`.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the build still running.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: docker.io/library/rust:1-alpine
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # Downloaded crates and the build directory, as ./dev keeps them.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .cache/cargo-registry
+            .cache/cargo-git
+            target
+          key: release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-
+
+      - name: Build (release)
+        run: |
+          mkdir -p .cache/cargo-registry .cache/cargo-git
+          docker run --rm \
+            -v "$PWD:/work" -w /work \
+            -v "$PWD/.cache/cargo-registry:/usr/local/cargo/registry" \
+            -v "$PWD/.cache/cargo-git:/usr/local/cargo/git" \
+            -e CARGO_TARGET_DIR=/work/target \
+            -e CARGO_TERM_COLOR=always \
+            "$IMAGE" sh -euc '
+              apk add --no-cache musl-dev gcc mold make perl git file
+              cargo build --release --locked
+              # The cache is restored as the runner user next time.
+              chown -R "$(stat -c %u:%g /work)" target .cache
+            '
+
+      - name: Check and name the executable
+        id: bin
+        run: |
+          bin="target/$TARGET/release/truematrix"
+          file "$bin"
+          file "$bin" | grep -q "static" || { echo "not a static executable" >&2; exit 1; }
+          "$bin" --version
+          name="truematrix-$(git describe --tags --always --dirty)-$TARGET"
+          mkdir -p dist
+          cp "$bin" "dist/truematrix"
+          (cd dist && sha256sum truematrix > truematrix.sha256)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.bin.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
