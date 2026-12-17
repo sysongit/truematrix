@@ -11,7 +11,7 @@ POD="truematrix-test"
 HS_CONTAINER="truematrix-tuwunel"
 HS_IMAGE="ghcr.io/matrix-construct/tuwunel:latest"
 HS_PORT="${TRUEMATRIX_HS_PORT:-8008}"
-TARGET="x86_64-unknown-linux-musl"
+TARGET="x86_64-unknown-linux-gnu"
 
 usage() {
     cat <<EOF

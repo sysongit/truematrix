@@ -1,28 +1,34 @@
 # truematrix development & build environment.
 #
-# Alpine is musl-native: the host target is x86_64-unknown-linux-musl and
-# rustc links statically by default, including the bundled C deps
-# (SQLite, mimalloc).
-FROM docker.io/library/rust:1-alpine
+# Debian (glibc): the executable links the system's libraries dynamically.
+# The graphical interface loads libwayland / libX11 / libxkbcommon at run
+# time, so they aren't needed to build, and the terminal interface works
+# without them. Built on bookworm so the binary runs on glibc >= 2.36.
+FROM docker.io/library/rust:1-bookworm
 
-RUN apk add --no-cache \
-        musl-dev \
-        gcc \
+RUN apt-get update && apt-get install -y --no-install-recommends \
         mold \
-        make \
-        perl \
-        git \
         file \
         curl \
-        ncurses \
+        ncurses-bin \
+    && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy rustfmt
 
 # cargo-deny: license / advisory / duplicate checks.
 RUN cargo install --locked cargo-deny \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
-# End-to-end tests (./dev e2e) drive the interface through tmux.
-RUN apk add --no-cache bash tmux jq dbus gnome-keyring
+# End-to-end tests (./dev e2e) drive the terminal interface through tmux,
+# and the graphical one through a virtual X server (screenshots with
+# ImageMagick, input with xdotool).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash tmux jq dbus dbus-x11 gnome-keyring libsecret-tools \
+        xvfb xdotool imagemagick x11-utils \
+        libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+        libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+        libegl1 libgl1 libgles2 libgl1-mesa-dri weston grim \
+        fonts-noto-core fonts-noto-color-emoji fonts-urw-base35 fontconfig \
+    && rm -rf /var/lib/apt/lists/*
 
 # CARGO_HOME holds the toolchain; keep the registry cache in a volume instead.
 ENV CARGO_HOME=/usr/local/cargo \

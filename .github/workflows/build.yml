@@ -1,10 +1,8 @@
-# Builds the static executable on every push (and pull request) and keeps it
-# as a downloadable artifact of the run.
+# Builds the executable on every push (and pull request) and keeps it as a
+# downloadable artifact of the run.
 #
-# The build runs in the same image as ./dev (Alpine, musl: one static
-# binary). GitHub's own actions (checkout, cache, upload) can't run inside
-# Alpine containers, so they run on the Ubuntu runner and only the build
-# goes through `docker run`.
+# The build runs in the same base image as ./dev (Debian bookworm), so the
+# executable runs wherever glibc is 2.36 or newer.
 name: build
 
 on:
@@ -21,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IMAGE: docker.io/library/rust:1-alpine
-  TARGET: x86_64-unknown-linux-musl
+  IMAGE: docker.io/library/rust:1-bookworm
+  TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   build:
@@ -38,8 +36,8 @@ jobs:
             .cache/cargo-registry
             .cache/cargo-git
             target
-          key: release-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-
+          key: release-gnu-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-gnu-
 
       - name: Build (release)
         run: |
@@ -50,8 +48,9 @@ jobs:
             -v "$PWD/.cache/cargo-git:/usr/local/cargo/git" \
             -e CARGO_TARGET_DIR=/work/target \
             -e CARGO_TERM_COLOR=always \
-            "$IMAGE" sh -euc '
-              apk add --no-cache musl-dev gcc mold make perl git file
+            "$IMAGE" bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends mold
               cargo build --release --locked
               # The cache is restored as the runner user next time.
               chown -R "$(stat -c %u:%g /work)" target .cache
@@ -62,7 +61,12 @@ jobs:
         run: |
           bin="target/$TARGET/release/truematrix"
           file "$bin"
-          file "$bin" | grep -q "static" || { echo "not a static executable" >&2; exit 1; }
+          # Window system and OpenGL libraries are loaded at run time: the
+          # terminal interface must start without them.
+          ldd "$bin"
+          if ldd "$bin" | grep -E "libX11|libxcb|libwayland|libxkbcommon|libGL|libEGL"; then
+            echo "linked to window system libraries" >&2; exit 1
+          fi
           "$bin" --version
           name="truematrix-$(git describe --tags --always --dirty)-$TARGET"
           mkdir -p dist

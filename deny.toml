@@ -1,7 +1,7 @@
 # cargo-deny policy: run with `./dev check`.
 
 [graph]
-targets = ["x86_64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
 # RustSec advisories: vulnerabilities fail the check, unmaintained crates warn.
