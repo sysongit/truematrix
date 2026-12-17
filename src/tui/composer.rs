@@ -104,6 +104,17 @@ impl Composer {
         self.reset_chains();
     }
 
+    /// Where the cursor is, in characters.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Put the cursor here (in characters; e.g. where the mouse clicked).
+    pub fn set_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.text.len());
+        self.reset_chains();
+    }
+
     /// The text before the cursor.
     pub fn before_cursor(&self) -> &[char] {
         &self.text[..self.cursor]

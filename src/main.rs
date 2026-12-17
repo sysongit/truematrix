@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod e2ee;
 mod export;
+mod gui;
 mod html;
 mod keyring;
 mod login;
@@ -33,7 +34,11 @@ use crate::session::Session;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
-#[command(name = "truematrix", version, about = "A terminal Matrix client")]
+#[command(
+    name = "truematrix",
+    version,
+    about = "A Matrix client, in a window or in the terminal"
+)]
 struct Cli {
     /// Account data directory [default: $XDG_DATA_HOME/truematrix]
     #[arg(long, env = "TRUEMATRIX_DATA_DIR", global = true)]
@@ -52,7 +57,15 @@ struct Cli {
     #[arg(long, env = "TRUEMATRIX_NO_MOUSE")]
     no_mouse: bool,
 
-    /// Without a command: open the full-screen interface.
+    /// Open the graphical interface (default when there's a display).
+    #[arg(long, global = true, conflicts_with = "tui")]
+    gui: bool,
+
+    /// Open the terminal interface, even when there's a display.
+    #[arg(long, global = true)]
+    tui: bool,
+
+    /// Without a command: open the interface.
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -332,23 +345,39 @@ async fn run(cli: Cli) -> Result<()> {
             .unwrap_or(tui::ImageMode::Auto),
         mouse: !cli.no_mouse && settings.mouse.unwrap_or(true),
     };
+    let interface = if cli.gui {
+        config::Interface::Gui
+    } else if cli.tui {
+        config::Interface::Tui
+    } else {
+        std::env::var("TRUEMATRIX_INTERFACE")
+            .ok()
+            .and_then(|v| clap::ValueEnum::from_str(&v, true).ok())
+            .or(settings.interface)
+            .unwrap_or_default()
+    }
+    .resolve();
+    let open = |session: Session| interface_run(session, interface, tui_opts);
     let keyring_default = settings.keyring.unwrap_or(true);
 
     let Some(command) = cli.command else {
         let account = Account::open(&data_dir)?;
         log_to_file(&data_dir)?;
         if !account.has_session() {
+            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                anyhow::bail!("not logged in yet: run `truematrix login <server>` in a terminal");
+            }
             // First run: log in, then straight into the interface.
             println!("Welcome to truematrix. Let's log in.");
             let server = prompt_line("Homeserver (for example matrix.org): ")?;
             let session =
                 login::login(account, &server, login::Method::Auto, None, keyring_default).await?;
-            return tui::run(session, tui_opts).await;
+            return open(session).await;
         }
         let passphrase = account.secret().await?;
         let session = Session::restore(account, &passphrase).await?;
         drop(passphrase);
-        return tui::run(session, tui_opts).await;
+        return open(session).await;
     };
 
     match command {
@@ -372,10 +401,11 @@ async fn run(cli: Cli) -> Result<()> {
                 !no_keyring && keyring_default,
             )
             .await?;
-            if no_open || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            let tui = interface == config::Interface::Tui;
+            if no_open || (tui && !std::io::IsTerminal::is_terminal(&std::io::stdout())) {
                 return Ok(());
             }
-            tui::run(session, tui_opts).await
+            open(session).await
         }
         Command::Config => {
             let Some(path) = config_path else {
@@ -394,6 +424,7 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("{:?}", tui_opts.images).to_lowercase()
             );
             println!("  mouse      {}", tui_opts.mouse);
+            println!("  interface  {}", format!("{interface:?}").to_lowercase());
             println!("  downloads  {}", media::downloads_dir().display());
             println!("  keyring    {}", keyring_default);
             Ok(())
@@ -466,6 +497,17 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+async fn interface_run(
+    session: Session,
+    interface: config::Interface,
+    opts: tui::Options,
+) -> Result<()> {
+    match interface {
+        config::Interface::Gui => gui::run(session, opts).await,
+        _ => tui::run(session, opts).await,
     }
 }
 

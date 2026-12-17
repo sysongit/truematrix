@@ -26,6 +26,46 @@ pub struct Settings {
     pub downloads: Option<PathBuf>,
     /// Keep the local data's key in the system keyring at login.
     pub keyring: Option<bool>,
+    /// Which interface: auto, gui, tui.
+    pub interface: Option<Interface>,
+    /// The graphical interface's font for messages (default: the
+    /// desktop's sans-serif font).
+    pub font: Option<String>,
+    /// Its font for everything else (default: the desktop's monospace).
+    pub font_mono: Option<String>,
+    /// The graphical interface's text size, in points at scale 1.
+    pub font_size: Option<f32>,
+    /// Draw the window with the GPU (default: when there's a real one).
+    pub gpu: Option<bool>,
+}
+
+/// Which interface to open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interface {
+    /// The graphical one when there's a display ($WAYLAND_DISPLAY or
+    /// $DISPLAY), else the terminal one.
+    #[default]
+    Auto,
+    Gui,
+    Tui,
+}
+
+impl Interface {
+    /// Auto, decided.
+    pub fn resolve(self) -> Interface {
+        match self {
+            Interface::Auto => {
+                let set = |v| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+                if set("WAYLAND_DISPLAY") || set("DISPLAY") {
+                    Interface::Gui
+                } else {
+                    Interface::Tui
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -93,6 +133,20 @@ pub const EXAMPLE: &str = r#"# truematrix settings. Everything is optional; remo
 
 # Where `s` saves attachments (default: your downloads folder).
 # downloads = "~/Downloads"
+
+# Which interface: "auto" (a window when there's a display, else the
+# terminal), "gui" or "tui". --gui / --tui choose for one run.
+# interface = "auto"
+
+# The window's fonts: for messages, for everything else, and the size
+# (default: the desktop's sans-serif and monospace fonts, 14).
+# font = "Inter"
+# font-mono = "JetBrains Mono"
+# font-size = 14
+
+# Draw the window with the GPU (OpenGL). Default: when there is one; false:
+# never; true: even if OpenGL is emulated by the processor.
+# gpu = true
 
 # At login, keep the local data's key in the system keyring (no passphrase)
 # when there is one. false: always choose a passphrase.

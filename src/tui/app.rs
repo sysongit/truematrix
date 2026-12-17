@@ -124,6 +124,10 @@ pub enum Msg {
         key: String,
         res: Result<super::images::Preview, String>,
     },
+    /// An image to show over everything (graphical interface).
+    Lightbox(Arc<tiny_skia::Pixmap>),
+    /// A file to send, picked in a file chooser.
+    Upload(std::path::PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,7 +180,7 @@ pub struct Switcher {
 
 pub struct App {
     pub client: Client,
-    pub(super) tx: UnboundedSender<Msg>,
+    pub(crate) tx: UnboundedSender<Msg>,
     pub own_user: OwnedUserId,
     pub rooms: Vector<RoomListItem>,
     pub selected: Option<OwnedRoomId>,
@@ -222,6 +226,10 @@ pub struct App {
     quit: bool,
     /// Height of the timeline area at the last draw (for paging).
     pub timeline_height: usize,
+    /// Driven by the graphical interface (no terminal to hand over).
+    pub gui: bool,
+    /// An image shown over everything, in the graphical interface.
+    pub lightbox: Option<Arc<tiny_skia::Pixmap>>,
 }
 
 impl App {
@@ -270,6 +278,8 @@ impl App {
             clear_screen: false,
             quit: false,
             timeline_height: 10,
+            gui: false,
+            lightbox: None,
         }
     }
 
@@ -308,12 +318,7 @@ impl App {
                     }
                     dirty = true;
                 }
-                _ = tick.tick() => {
-                    if self.status.as_ref().is_some_and(|s| s.2.elapsed() > STATUS_TTL) {
-                        self.status = None;
-                        dirty = true;
-                    }
-                }
+                _ = tick.tick() => dirty |= self.tick(),
             }
             if let Some(file) = self.view_external.take() {
                 // cacaview needs the terminal, and its keys: stop reading
@@ -344,6 +349,33 @@ impl App {
         }
     }
 
+    /// Once a second: expire the status message. Returns whether anything
+    /// changed.
+    pub(crate) fn tick(&mut self) -> bool {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.2.elapsed() > STATUS_TTL)
+        {
+            self.status = None;
+            return true;
+        }
+        false
+    }
+
+    /// When the status message goes away by itself.
+    pub(crate) fn status_expires(&self) -> Option<Instant> {
+        self.status.as_ref().map(|s| s.2 + STATUS_TTL)
+    }
+
+    pub(crate) fn quitting(&self) -> bool {
+        self.quit
+    }
+
+    pub(crate) fn quit(&mut self) {
+        self.quit = true;
+    }
+
     pub(super) fn info(&mut self, text: impl Into<String>) {
         self.status = Some((Level::Info, text.into(), Instant::now()));
     }
@@ -354,7 +386,7 @@ impl App {
 
     // ---- background updates ----
 
-    fn on_msg(&mut self, msg: Msg) {
+    pub(crate) fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Rooms(diffs) => {
                 for diff in diffs {
@@ -456,6 +488,11 @@ impl App {
                 self.view_external = Some(file);
             }
             Msg::ImageLoaded { key, res } => self.images.loaded(key, res),
+            Msg::Lightbox(img) => {
+                self.status = None;
+                self.lightbox = Some(img);
+            }
+            Msg::Upload(path) => self.upload(&path.to_string_lossy()),
             Msg::Spaces(spaces) => self.on_spaces(spaces),
             Msg::Redraw => {}
             Msg::AppendInfo(line) => {
@@ -826,7 +863,7 @@ impl App {
         self.select(id);
     }
 
-    fn select_index(&mut self, i: usize) {
+    pub fn select_index(&mut self, i: usize) {
         if let Some(r) = self.rooms.get(i) {
             let id = r.room_id().to_owned();
             self.select(id);
@@ -839,7 +876,7 @@ impl App {
 
     /// Work that depends on what the last draw showed: load older messages
     /// when their top is on screen; mark the room read when its bottom is.
-    fn after_draw(&mut self) {
+    pub(crate) fn after_draw(&mut self) {
         self.images.spawn_loads(&self.client, &self.tx);
         let focused = self.focused;
         let tx = self.tx.clone();
@@ -887,7 +924,7 @@ impl App {
 
     // ---- input ----
 
-    fn on_event(&mut self, ev: Event) {
+    pub(crate) fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Paste(s) => {
@@ -978,7 +1015,7 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, k: KeyEvent) {
+    pub(crate) fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -1334,7 +1371,7 @@ impl App {
     }
 
     /// Run a `/command`. Returns whether the input should be cleared.
-    fn command(&mut self, line: &str) -> bool {
+    pub(crate) fn command(&mut self, line: &str) -> bool {
         let (name, arg) = match line.split_once(char::is_whitespace) {
             Some((n, a)) => (n, a.trim()),
             None => (line, ""),

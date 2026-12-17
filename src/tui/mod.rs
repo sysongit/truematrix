@@ -1,11 +1,13 @@
-//! The full-screen interface.
+//! The full-screen interface, and the state and logic it shares with the
+//! graphical one (`crate::gui`): `App` holds everything on screen and does
+//! everything the keys do; each frontend draws it and feeds it input.
 
-mod actions;
-mod app;
-mod bridges;
-mod caca;
-mod cmds;
-mod images;
+pub(crate) mod actions;
+pub(crate) mod app;
+pub(crate) mod bridges;
+pub(crate) mod caca;
+pub(crate) mod cmds;
+pub(crate) mod images;
 
 pub use app::display_room_name;
 pub use images::Mode as ImageMode;
@@ -15,13 +17,14 @@ pub struct Options {
     pub images: ImageMode,
     pub mouse: bool,
 }
-mod composer;
-mod emoji;
-mod modal;
-mod ui;
-mod wrap;
+pub(crate) mod composer;
+pub(crate) mod emoji;
+pub(crate) mod modal;
+pub(crate) mod ui;
+pub(crate) mod wrap;
 
 use std::io::{Stdout, stdout};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,7 +40,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use matrix_sdk::Client;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::{self, RoomListService, filters};
@@ -53,7 +56,18 @@ use crate::sync;
 use app::{App, Level, Msg};
 use modal::E2eeMsg;
 
-pub async fn run(session: Session, opts: Options) -> Result<()> {
+/// What runs behind either interface: the sync, and the tasks that feed
+/// the app with rooms, spaces, connection and encryption state.
+pub(crate) struct Core {
+    pub sync: Arc<SyncService>,
+    client: Client,
+    tx: UnboundedSender<Msg>,
+    pub rx: UnboundedReceiver<Msg>,
+    filter_tx: UnboundedSender<Option<app::RoomSet>>,
+    _session: Session,
+}
+
+pub(crate) async fn start(session: Session) -> Result<Core> {
     let client = session.client.clone();
     // Offline mode: on network errors the sync service waits for the server
     // to come back and restarts by itself, instead of stopping for good.
@@ -77,16 +91,46 @@ pub async fn run(session: Session, opts: Options) -> Result<()> {
     spawn_key_check(sync.room_list_service(), client.clone(), tx.clone());
     spawn_e2ee_watch(sync.room_list_service(), client.clone(), tx.clone());
     sync.start().await;
+    Ok(Core {
+        sync,
+        client,
+        tx,
+        rx,
+        filter_tx,
+        _session: session,
+    })
+}
 
+impl Core {
+    /// The app on top of these services, showing images with `images`.
+    pub fn app(&self, images: images::Images) -> App {
+        let bridge_check = bridges::spawn(self.client.clone(), self.tx.clone());
+        App::new(
+            self.client.clone(),
+            self.tx.clone(),
+            images,
+            self.filter_tx.clone(),
+            bridge_check,
+        )
+    }
+
+    pub async fn stop(self) {
+        sync::stop_sync(&self.sync).await;
+    }
+}
+
+pub async fn run(session: Session, opts: Options) -> Result<()> {
+    let mut core = start(session).await?;
     let mut term = Term::enter(opts.mouse).context("setting up the terminal")?;
     // Asks the terminal about graphics: before reading any key events.
     let images = images::Images::new(opts.images);
-    let bridge_check = bridges::spawn(client.clone(), tx.clone());
-    let mut app = App::new(client, tx, images, filter_tx, bridge_check);
+    let mut app = core.app(images);
     app.mouse = opts.mouse;
+    let rx = std::mem::replace(&mut core.rx, mpsc::unbounded_channel().1);
     let res = app.run(&mut term.terminal, rx).await;
     drop(term);
-    sync::stop_sync(&sync).await;
+    drop(app);
+    core.stop().await;
     res
 }
 
@@ -227,6 +271,17 @@ fn spawn_key_check(rls: Arc<RoomListService>, client: Client, tx: UnboundedSende
     });
 }
 
+/// What a stream yields, without repeats; it never ends.
+fn changes<T: PartialEq + Clone>(s: impl Stream<Item = T>) -> impl Stream<Item = T> {
+    let mut last = None;
+    s.filter(move |v| {
+        let new = last.as_ref() != Some(v);
+        last = Some(v.clone());
+        std::future::ready(new)
+    })
+    .chain(futures_util::stream::pending())
+}
+
 /// Keep the encryption status current, and surface verification requests.
 fn spawn_e2ee_watch(rls: Arc<RoomListService>, client: Client, tx: UnboundedSender<Msg>) {
     let (req_tx, mut req_rx) = mpsc::unbounded_channel();
@@ -247,8 +302,10 @@ fn spawn_e2ee_watch(rls: Arc<RoomListService>, client: Client, tx: UnboundedSend
             }
         }
         let enc = client.encryption();
-        let mut verification = enc.verification_state();
-        let mut recovery = enc.recovery().state_stream();
+        // Checking the status makes the SDK announce the same state again:
+        // only real changes count, or this would go round and round.
+        let mut verification = pin!(changes(enc.verification_state()));
+        let mut recovery = pin!(changes(enc.recovery().state_stream()));
         loop {
             match e2ee::status(&client).await {
                 Ok(s) => {
@@ -342,4 +399,18 @@ fn restore_terminal() {
         crossterm::cursor::Show
     );
     let _ = disable_raw_mode();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_skips_repeats_and_never_ends() {
+        use futures_util::FutureExt;
+        let mut s = pin!(changes(futures_util::stream::iter([1, 1, 2, 2, 1])));
+        let got: Vec<i32> = std::iter::from_fn(|| s.next().now_or_never().flatten()).collect();
+        assert_eq!(got, [1, 2, 1]);
+        assert!(s.next().now_or_never().is_none());
+    }
 }

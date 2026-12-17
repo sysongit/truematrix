@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
-description = "A terminal Matrix client"
+description = "A Matrix client for the terminal and the desktop"
 publish = false
 
 [dependencies]
@@ -41,6 +41,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 url = { version = "2", features = ["serde"] }
 zeroize = "1"
+# Graphical interface: a plain window (libwayland / libX11 are loaded at run
+# time) drawn with OpenGL (libEGL / libGL, also loaded at run time), or by
+# the processor (softbuffer, tiny-skia) where there's no GPU; text shaped by
+# cosmic-text with system fonts.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "x11", "wayland"] }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "x11", "wayland"] }
+glow = "0.18"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+cosmic-text = "0.19"
 
 # Full debug info for the SDK makes debug builds ~15 GB; line tables are
 # enough for backtraces.

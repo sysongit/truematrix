@@ -193,7 +193,7 @@ impl App {
         true
     }
 
-    fn start_reply(&mut self) {
+    pub fn start_reply(&mut self) {
         let Some(ev) = self.selected_event() else {
             return;
         };
@@ -413,6 +413,26 @@ impl App {
         };
         if !matches!(msg, MessageType::Image(_)) {
             self.error("Not an image");
+            return;
+        }
+        if self.gui {
+            let (client, tx) = (self.client.clone(), self.tx.clone());
+            self.info(format!("Downloading {name}…"));
+            tokio::spawn(async move {
+                let res = async {
+                    let data = media::download(&client, &msg).await?;
+                    tokio::task::spawn_blocking(move || {
+                        let img = media::decode_image(&data)?;
+                        crate::gui::paint::pixmap_from_image(&img, 4096, 4096)
+                    })
+                    .await?
+                }
+                .await;
+                let _ = tx.send(match res {
+                    Ok(p) => Msg::Lightbox(Arc::new(p)),
+                    Err(e) => Msg::Status(Level::Error, format!("viewing: {e:#}")),
+                });
+            });
             return;
         }
         if !super::caca::has("cacaview") {

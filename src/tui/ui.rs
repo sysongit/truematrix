@@ -68,7 +68,7 @@ pub mod theme {
 }
 
 /// Messages from the same sender this close together share one name label.
-const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
+pub(crate) const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -605,13 +605,14 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
         match proto {
             Preview::Graphics(p) => f.render_widget(ratatui_image::Image::new(p), rect),
             Preview::Text(lines) => f.render_widget(Paragraph::new(lines.clone()), rect),
+            Preview::Pixels(_) => {}
         }
     }
 }
 
 /// Our own messages that someone else has read. A read receipt marks a
 /// message and everything before it as read.
-fn own_messages_read(items: &Vector<Arc<TimelineItem>>, me: &UserId) -> HashSet<String> {
+pub(crate) fn own_messages_read(items: &Vector<Arc<TimelineItem>>, me: &UserId) -> HashSet<String> {
     let mut read = HashSet::new();
     let mut seen = false;
     for item in items.iter().rev() {
@@ -636,7 +637,7 @@ fn sender_width(width: usize) -> usize {
     (width / 6).clamp(8, 20)
 }
 
-fn is_info(c: &TimelineItemContent) -> bool {
+pub(crate) fn is_info(c: &TimelineItemContent) -> bool {
     matches!(
         c,
         TimelineItemContent::MembershipChange(_)
@@ -1037,7 +1038,7 @@ fn event_lines(
 }
 
 /// A stable colour per user, from the terminal's own palette.
-fn user_color(user: &UserId) -> Color {
+pub(crate) fn user_color(user: &UserId) -> Color {
     // Bright enough to read on a dark background; no plain blue/red, which
     // are dim in many themes.
     const PALETTE: [Color; 10] = [
@@ -1151,7 +1152,7 @@ fn draw_switcher(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The help screen: sections of (keys, what they do).
-const HELP: &[(&str, &[(&str, &str)])] = &[
+pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Rooms",
         &[

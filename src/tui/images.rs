@@ -59,7 +59,14 @@ pub enum Preview {
     Graphics(Box<Protocol>),
     /// Character art.
     Text(Vec<ratatui::text::Line<'static>>),
+    /// Pixels, for the graphical interface (up to `PIXELS_W` × `PIXELS_H`).
+    Pixels(std::sync::Arc<tiny_skia::Pixmap>),
 }
+
+/// The largest preview kept for the graphical interface, in pixels (twice
+/// what it shows at scale 1, for HiDPI screens).
+pub const PIXELS_W: u32 = 800;
+pub const PIXELS_H: u32 = 600;
 
 impl Preview {
     /// Size in cells.
@@ -73,6 +80,8 @@ impl Preview {
                 lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16,
                 lines.len() as u16,
             ),
+            // Not for the terminal.
+            Preview::Pixels(_) => Size::new(u16::MAX, u16::MAX),
         }
     }
 }
@@ -81,6 +90,7 @@ impl Preview {
 enum Renderer {
     Graphics(Picker),
     Caca,
+    Pixels,
 }
 
 pub struct Images {
@@ -120,10 +130,21 @@ impl Images {
                 tracing::info!("image previews: {:?}", p.protocol_type())
             }
             Some(Renderer::Caca) => tracing::info!("image previews: img2txt"),
+            Some(Renderer::Pixels) => {}
             None => {}
         }
         Self {
             renderer,
+            slots: HashMap::new(),
+            order: Vec::new(),
+            wanted: Vec::new(),
+        }
+    }
+
+    /// Previews as pixels, for the graphical interface.
+    pub fn pixels(on: bool) -> Self {
+        Self {
+            renderer: on.then_some(Renderer::Pixels),
             slots: HashMap::new(),
             order: Vec::new(),
             wanted: Vec::new(),
@@ -207,6 +228,8 @@ async fn load(client: &Client, msg: &MessageType, renderer: Renderer) -> Result<
                 .new_protocol(img, Size::new(MAX_COLS, MAX_ROWS), Resize::Fit(None))
                 .map(|p| Preview::Graphics(Box::new(p)))
                 .context("encoding for the terminal"),
+            Renderer::Pixels => crate::gui::paint::pixmap_from_image(&img, PIXELS_W, PIXELS_H)
+                .map(|p| Preview::Pixels(std::sync::Arc::new(p))),
             Renderer::Caca => {
                 let (cols, rows) =
                     super::caca::cells(img.width(), img.height(), MAX_COLS, MAX_ROWS);

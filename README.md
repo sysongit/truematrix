@@ -1,7 +1,8 @@
 # truematrix
 
-A terminal Matrix client: one static Linux executable, a full-screen TUI,
-end-to-end encryption.
+A Matrix client for the terminal and the desktop: one Linux executable with
+a full-screen TUI and a window that works the same way, end-to-end
+encryption.
 
 Status: early development. Login, encrypted messaging, the room list and
 timeline, device verification, recovery key and key backup work; replies,
@@ -12,7 +13,8 @@ reactions, threads and media are next.
 ```sh
 truematrix login example.org        # OAuth device code (preferred) or password; then opens the interface
                                     # (just running `truematrix` the first time asks for the server too)
-truematrix                          # full-screen interface
+truematrix                          # the window if there's a display, else the terminal interface
+truematrix --tui                    # the terminal interface (--gui: the window)
 ```
 
 In the interface (F1 shows this too):
@@ -152,13 +154,26 @@ For scripts and tests only, `TRUEMATRIX_INSECURE_PASSPHRASE` and
 `TRUEMATRIX_INSECURE_PASSWORD` skip the prompts (anything that can read the
 process environment can read them).
 
+### The window
+
+The same interface and keys as in the terminal (F1), and everything also
+works with the mouse: hover a message for what can be done with it, click a
+key hint to press it, drop a file to send it (on X11). The first login still happens
+in a terminal.
+
+It's drawn with OpenGL (3.3, or ES 3.0), and by the processor where there's
+no GPU; the log says which. libwayland or libX11, libxkbcommon and libEGL or
+libGL are loaded only when the window opens, so the terminal interface runs
+without them.
+
 ## Settings
 
 `truematrix config` shows where the settings file is
 (`$XDG_CONFIG_HOME/truematrix/config.toml`, or `--config`) and what's in
 effect; the first time, it writes a commented example. Settings: `data-dir`,
 `images` (auto, caca, graphics, halfblocks, off), `mouse`, `downloads`,
-`keyring`. Command-line options and `TRUEMATRIX_*` variables win over the
+`keyring`, `interface` (auto, gui, tui), and for the window `font` (messages),
+`font-mono` (everything else), `font-size`, `gpu`. Command-line options and `TRUEMATRIX_*` variables win over the
 file; a misspelled setting is an error that names the valid ones.
 
 ## Building
@@ -166,8 +181,8 @@ file; a misspelled setting is an error that names the valid ones.
 Everything happens inside podman; the host needs only `podman` and `bash`.
 
 ```sh
-./dev build            # debug build, ~2 s after a change -> target/x86_64-unknown-linux-musl/debug/truematrix
-./dev release          # optimized, minutes -> target/x86_64-unknown-linux-musl/release/truematrix
+./dev build            # debug build, ~2 s after a change -> target/x86_64-unknown-linux-gnu/debug/truematrix
+./dev release          # optimized, minutes -> target/x86_64-unknown-linux-gnu/release/truematrix
 ./dev dist             # smallest, for publishing (~15 min) -> .../dist/truematrix
 ./dev check            # rustfmt, clippy, cargo-deny (licenses, advisories)
 ./dev test
