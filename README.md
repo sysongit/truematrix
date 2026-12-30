@@ -8,6 +8,22 @@ Status: early development. Login, encrypted messaging, the room list and
 timeline, device verification, recovery key and key backup work; replies,
 reactions, threads and media are next.
 
+## Download
+
+Linux x86-64, glibc 2.36 or newer:
+
+- the latest build of main:
+  [truematrix](https://github.com/sysongit/truematrix/releases/download/nightly/truematrix)
+  ([checksum](https://github.com/sysongit/truematrix/releases/download/nightly/truematrix.sha256))
+- versions: [releases](https://github.com/sysongit/truematrix/releases)
+
+```sh
+curl -LO https://github.com/sysongit/truematrix/releases/download/nightly/truematrix
+chmod +x truematrix
+```
+
+A version is released by pushing its tag: `git tag v0.1.0 && git push --tags`.
+
 ## Usage
 
 ```sh
