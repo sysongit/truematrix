@@ -86,6 +86,8 @@ pub async fn run(session: Session, opts: crate::tui::Options) -> Result<()> {
         hovered: None,
         last_click: None,
         wheel: 0.0,
+        zoom: 1.0,
+        last_wheel: None,
         error: None,
         next_frame: None,
     };
@@ -158,6 +160,9 @@ struct Gui {
     last_click: Option<(Instant, (f32, f32))>,
     /// Wheel movement not yet a whole line.
     wheel: f32,
+    /// C-+ / C-- on top of the scale setting.
+    zoom: f32,
+    last_wheel: Option<(Instant, MouseScrollDelta)>,
     error: Option<anyhow::Error>,
     /// Draw again then (an animation runs).
     next_frame: Option<Instant>,
@@ -185,6 +190,18 @@ impl ApplicationHandler<Msg> for Gui {
         );
         match Painter::open(el, attrs) {
             Ok((window, painter)) => {
+                // A scale setting other than the screen's: the window's
+                // size follows it.
+                if let Some(s) = crate::config::get().scale {
+                    let k = s as f64 / window.scale_factor();
+                    if (k - 1.0).abs() > 0.01 {
+                        let size = |w: f64, h: f64| {
+                            LogicalSize::new(w * k, h * k).to_physical::<u32>(window.scale_factor())
+                        };
+                        window.set_min_inner_size(Some(size(420.0, 320.0)));
+                        let _ = window.request_inner_size(size(1120.0, 740.0));
+                    }
+                }
                 self.window = Some(window);
                 self.painter = Some(painter);
                 self.redraw();
@@ -244,7 +261,18 @@ impl ApplicationHandler<Msg> for Gui {
                 button,
                 ..
             } => self.on_click(button),
-            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            WindowEvent::MouseWheel { delta, .. } => {
+                // Some X servers report each notch twice, at once.
+                let now = Instant::now();
+                let twice = matches!(delta, MouseScrollDelta::LineDelta(..))
+                    && self.last_wheel.is_some_and(|(t, d)| {
+                        d == delta && now.duration_since(t) < Duration::from_millis(1)
+                    });
+                self.last_wheel = Some((now, delta));
+                if !twice {
+                    self.on_wheel(delta);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if self.app.lightbox.is_some() {
                     if event.state.is_pressed() {
@@ -261,6 +289,7 @@ impl ApplicationHandler<Msg> for Gui {
                         self.redraw();
                     }
                     Some(keys::Input::Paste) => self.paste(false),
+                    Some(keys::Input::Zoom(z)) => self.zoom(z),
                     None => {}
                 }
             }
@@ -303,6 +332,7 @@ impl Gui {
     }
 
     fn draw(&mut self) -> Result<()> {
+        let scale = self.scale();
         let (Some(window), Some(painter)) = (&self.window, &mut self.painter) else {
             return Ok(());
         };
@@ -311,11 +341,6 @@ impl Gui {
             return Ok(());
         }
         self.canvas.begin(size.width, size.height);
-        // The text size setting zooms the whole interface.
-        let zoom = crate::config::get()
-            .font_size
-            .map_or(1.0, |s| (s / 14.0).clamp(0.6, 3.0));
-        let scale = window.scale_factor() as f32 * zoom;
         self.fonts.scale = scale;
         let hc = crate::config::high_contrast();
         self.fonts.high_contrast = hc;
@@ -388,7 +413,7 @@ impl Gui {
         let (x, y) = self.mouse?;
         let size = window.inner_size();
         let (w, h) = (size.width as f32, size.height as f32);
-        let d = 6.0 * window.scale_factor() as f32;
+        let d = 6.0 * self.scale();
         let (l, r, t, b) = (x < d, x >= w - d, y < d, y >= h - d);
         Some(match (l, r, t, b) {
             (true, _, true, _) => ResizeDirection::NorthWest,
@@ -557,6 +582,15 @@ impl Gui {
             MouseScrollDelta::LineDelta(_, y) => y * 3.0,
             MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => y as f32 / lh,
         };
+        if self.mods.control_key() {
+            self.wheel += lines / 3.0;
+            let n = self.wheel.trunc();
+            self.wheel -= n;
+            if n != 0.0 {
+                self.zoom(n.signum() as i8);
+            }
+            return;
+        }
         let app = &mut self.app;
         if app.show_help {
             self.wheel += lines;
@@ -586,6 +620,47 @@ impl Gui {
             self.app.on_event(Event::Paste(text));
             self.redraw();
         }
+    }
+}
+
+/// Scale bounds, and one step of C-+ / C--.
+const MIN_SCALE: f32 = 0.5;
+const MAX_SCALE: f32 = 4.0;
+const ZOOM_STEP: f32 = 1.1;
+
+impl Gui {
+    /// Device pixels per logical pixel: the setting, else the screen's,
+    /// times the text size setting and C-+ / C--.
+    fn scale(&self) -> f32 {
+        self.unclamped_scale().clamp(MIN_SCALE, MAX_SCALE)
+    }
+
+    fn unclamped_scale(&self) -> f32 {
+        let c = crate::config::get();
+        let base = c.scale.unwrap_or_else(|| {
+            self.window
+                .as_ref()
+                .map_or(1.0, |w| w.scale_factor() as f32)
+        });
+        let text = c.font_size.map_or(1.0, |s| (s / 14.0).clamp(0.6, 3.0));
+        base * text * self.zoom
+    }
+
+    fn zoom(&mut self, z: i8) {
+        self.zoom = match z {
+            0 => 1.0,
+            1 => self.zoom * ZOOM_STEP,
+            _ => self.zoom / ZOOM_STEP,
+        };
+        // Stop at the bounds, so the way back takes no extra steps.
+        let s = self.unclamped_scale();
+        self.zoom *= s.clamp(MIN_SCALE, MAX_SCALE) / s;
+        let pct = (self.scale() * 100.0).round();
+        self.app.on_msg(Msg::Status(
+            crate::tui::app::Level::Info,
+            format!("Scale {pct}%"),
+        ));
+        self.redraw();
     }
 }
 

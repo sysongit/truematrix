@@ -35,6 +35,9 @@ pub struct Settings {
     pub font_mono: Option<String>,
     /// The graphical interface's text size, in points at scale 1.
     pub font_size: Option<f32>,
+    /// The window's scale (2 for a HiDPI screen; default: what the screen
+    /// says).
+    pub scale: Option<f32>,
     /// Draw the window with the GPU (default: when there's a real one).
     pub gpu: Option<bool>,
     /// The reaction `+` adds (an emoji or a `:shortcode:`).
@@ -162,6 +165,11 @@ pub const EXAMPLE: &str = r#"# truematrix settings. Everything is optional; remo
 # font = "Inter"
 # font-mono = "JetBrains Mono"
 # font-size = 14
+
+# How big the window draws everything: 2 on a HiDPI screen, 1.5 in
+# between (default: what the desktop says). In the window, C-+ C-- C-0
+# (or Ctrl and the wheel) change it until the next start.
+# scale = 2
 
 # The reaction + adds to a message: an emoji or a :shortcode:.
 # reaction = "👍"

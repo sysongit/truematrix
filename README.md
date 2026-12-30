@@ -108,6 +108,7 @@ high-contrast = true       # black and white only, in both interfaces
 font = "Inter"             # messages in the window; default: the desktop's
 font-mono = "Iosevka"      # everything else in the window
 font-size = 13
+scale = 2                  # the window on a HiDPI screen; C-+ C-- C-0 change it
 images = "halfblocks"      # in the terminal: caca, graphics, halfblocks, off
 ```
 

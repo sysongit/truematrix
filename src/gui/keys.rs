@@ -32,11 +32,28 @@ pub enum Input {
     Keys(Vec<KeyEvent>),
     /// Paste from the clipboard (C-S-v, S-Insert).
     Paste,
+    /// Everything bigger (1), smaller (-1), or back to the setting (0).
+    Zoom(i8),
 }
 
 pub fn translate(ev: &WinitKey, m: ModifiersState) -> Option<Input> {
     if !ev.state.is_pressed() {
         return None;
+    }
+    // C-+ (or C-=), C--, C-0: as in browsers.
+    if m.control_key() && !m.alt_key() {
+        let zoom = |k: &Key| match k {
+            Key::Character(c) => match c.as_str() {
+                "+" | "=" => Some(1),
+                "-" | "_" => Some(-1),
+                "0" => Some(0),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(z) = zoom(&ev.logical_key).or_else(|| zoom(&ev.key_without_modifiers())) {
+            return Some(Input::Zoom(z));
+        }
     }
     let mut mods = KeyModifiers::NONE;
     if m.control_key() {

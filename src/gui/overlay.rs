@@ -697,6 +697,10 @@ fn draw_help(fr: &mut Frame, app: &mut App, full: Rect) {
             ("drop a file".into(), "send it to the room".into()),
             ("middle click".into(), "paste the selection".into()),
             ("c-S-v".into(), "paste".into()),
+            (
+                "c-+ c-- c-0".into(),
+                "bigger, smaller, back to the scale setting (or c-wheel)".into(),
+            ),
         ],
     ));
 
