@@ -34,6 +34,8 @@ pub const MAGENTA: Rgba = Rgba::hex(0xb69cbd);
 pub const CYAN: Rgba = Rgba::hex(0x8eaeb3);
 
 pub const HOVER: Rgba = Rgba(255, 255, 255, 9);
+/// Under a message the pointer is on (not shown in high contrast).
+pub const ROW_HOVER: Rgba = Rgba(254, 254, 254, 9);
 pub const PRESSED: Rgba = Rgba(255, 255, 255, 18);
 pub const SELECTED: Rgba = Rgba(255, 255, 255, 14);
 /// A selected message: a warm slab.

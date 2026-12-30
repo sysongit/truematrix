@@ -170,6 +170,8 @@ pub struct Fonts {
     /// A colour emoji font, if there's one.
     emoji: Option<String>,
     pub scale: f32,
+    /// Black and white: colour turns into bold or italic.
+    pub high_contrast: bool,
     layouts: HashMap<u64, (Rc<Text>, u64)>,
     frame: u64,
 }
@@ -261,6 +263,7 @@ impl Fonts {
             mono,
             emoji,
             scale: 1.0,
+            high_contrast: false,
             layouts: HashMap::new(),
             frame: 0,
         }
@@ -331,7 +334,9 @@ impl Fonts {
         let family = self.family.clone();
         let mono = self.mono.clone();
         let emoji_family = self.emoji.clone();
+        let hc = self.high_contrast;
         let attrs = |s: &Style, i: usize, emoji: bool| {
+            let s = &if hc { contrast(*s) } else { *s };
             let mut a = Attrs::new()
                 .family(match &emoji_family {
                     Some(e) if emoji => Family::Name(e),
@@ -431,7 +436,7 @@ impl Fonts {
                 }
                 let thick = (g.font_size / 14.0).max(1.0).round();
                 if s.underline {
-                    c.fill(
+                    c.ink(
                         super::paint::Rect::new(
                             (x + g.x).floor(),
                             (y + run.line_y + g.font_size * 0.14).round(),
@@ -442,7 +447,7 @@ impl Fonts {
                     );
                 }
                 if s.strike {
-                    c.fill(
+                    c.ink(
                         super::paint::Rect::new(
                             (x + g.x).floor(),
                             (y + run.line_y - g.font_size * 0.3).round(),
@@ -476,6 +481,20 @@ impl Fonts {
     pub fn glyph_once(&mut self, key: CacheKey) -> Option<SwashImage> {
         self.cache.get_image_uncached(&mut self.fs, key)
     }
+}
+
+/// What colour said, said in black and white: coloured text bold, faint
+/// interface text italic.
+fn contrast(mut s: Style) -> Style {
+    let Rgba(r, g, b, _) = s.color;
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    if hi - lo > 40 {
+        s.bold = true;
+    }
+    if s.mono && super::paint::luma(s.color) < 0.5 {
+        s.italic = true;
+    }
+    s
 }
 
 /// Characters drawn as emoji.

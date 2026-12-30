@@ -664,7 +664,9 @@ fn draw_help(fr: &mut Frame, app: &mut App, full: Rect) {
                     .map(|(k, d)| {
                         (
                             k.to_lowercase(),
-                            lower(d).replace(" full screen (cacaview)", ""),
+                            lower(d)
+                                .replace(" full screen (cacaview)", "")
+                                .replace("👍", crate::config::reaction()),
                         )
                     })
                     .collect(),

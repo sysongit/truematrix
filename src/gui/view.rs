@@ -227,7 +227,7 @@ fn draw_top_bar(fr: &mut Frame, app: &App, r: Rect) {
         let close = matches!(action, Action::Close);
         if k > 0.0 {
             let bg = if close {
-                Rgba::hex(0x8f3b35).alpha(k)
+                super::paint::CLOSE.alpha(k)
             } else {
                 t::PRESSED.alpha(k)
             };
@@ -443,7 +443,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str, Vec<KeyEvent>)> {
             ("t", "thread", vec![ch('t')]),
             ("e", "edit", vec![ch('e')]),
             ("d", "delete", vec![ch('d')]),
-            ("+", "👍", vec![ch('+')]),
+            ("+", crate::config::reaction(), vec![ch('+')]),
             ("a", "react", vec![ch('a')]),
             ("c", "copy", vec![ch('c')]),
             ("i", "info", vec![ch('i')]),
@@ -754,6 +754,8 @@ enum Part {
     Fill(Rect, Rgba, f32),
     Image(Arc<Pixmap>, Rect),
     Button(Rect, Action),
+    /// Clickable, without a highlight (an image).
+    Hit(Rect, Action),
 }
 
 struct Laid {
@@ -903,7 +905,7 @@ fn draw_timeline(fr: &mut Frame, app: &mut App, area: Rect) {
             if selected {
                 fr.c.fill(row, t::SELECTED_MSG);
             } else if k > 0.0 {
-                fr.c.fill(row, t::HOVER.alpha(k));
+                fr.c.fill(row, t::ROW_HOVER.alpha(k));
             }
             fr.hit(row, Action::Message(uid.clone()));
             if (hovered || selected) && !l.actions.is_empty() {
@@ -1016,6 +1018,7 @@ fn draw_parts(fr: &mut Frame, parts: &[Part], top: f32) {
                 let rr = Rect::new(r.x, top + r.y, r.w, r.h);
                 fr.button(rr, a.clone());
             }
+            Part::Hit(r, a) => fr.hit(Rect::new(r.x, top + r.y, r.w, r.h), a.clone()),
         }
     }
 }
@@ -1360,7 +1363,7 @@ fn layout_item(
                 y += fr.px(6.0);
                 let r = Rect::new(cols.body_x, y, iw, ih);
                 l.parts.push(Part::Image(pm.clone(), r));
-                l.parts.push(Part::Button(
+                l.parts.push(Part::Hit(
                     r,
                     Action::MessageKeys(uid.clone(), vec![ch('v')]),
                 ));
@@ -1388,11 +1391,17 @@ fn layout_item(
         let mut x = cols.body_x;
         let ch_h = fr.px(24.0);
         for (k, count, mine) in &e.reactions {
+            // Only a count when there's more than one.
+            let n = if *count > 1 {
+                format!(" {count}")
+            } else {
+                String::new()
+            };
             let tx = fr.f.layout(
                 &[
                     (k.as_str(), Style::new(t::TEXT, t::LABEL)),
                     (
-                        &format!(" {count}"),
+                        n.as_str(),
                         Style::new(if *mine { t::ACCENT } else { t::DIM }, t::LABEL).bold(),
                     ),
                 ],
@@ -1440,7 +1449,7 @@ fn layout_item(
         if !in_thread {
             l.actions.push(("thread", 't'));
         }
-        l.actions.push(("👍", '+'));
+        l.actions.push((crate::config::reaction(), '+'));
         l.actions.push(("react", 'a'));
         if ev.is_own() && ev.is_editable() {
             l.actions.push(("edit", 'e'));

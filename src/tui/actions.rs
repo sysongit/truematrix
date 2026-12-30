@@ -159,7 +159,7 @@ impl App {
             KeyCode::Char('r') | KeyCode::Enter => self.start_reply(),
             KeyCode::Char('e') => self.start_edit(),
             KeyCode::Char('d') => self.ask_delete(),
-            KeyCode::Char('+') => self.react_selected("👍"),
+            KeyCode::Char('+') => self.react_selected(crate::config::reaction()),
             KeyCode::Char('a') => {
                 if let Some(ev) = self.selected_event() {
                     self.modal = Some(Modal::Input {

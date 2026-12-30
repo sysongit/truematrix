@@ -10,12 +10,15 @@ use tiny_skia::{
     FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PremultipliedColorU8,
     Rect as SkRect, SpreadMode, Stroke, Transform,
 };
+use winit::raw_window_handle::HasWindowHandle;
 use winit::window::Window;
 
 use super::paint::{Canvas, Cmd, Rect, Rgba};
 use super::text::Fonts;
 
 pub struct Painter {
+    /// On Wayland, winit waits for the compositor before the next frame.
+    pub paced: bool,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     pm: Pixmap,
 }
@@ -25,11 +28,15 @@ impl Painter {
         let ctx = softbuffer::Context::new(window.clone())
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("drawing in the window")?;
+        let paced = matches!(
+            window.window_handle().map(|h| h.as_raw()),
+            Ok(winit::raw_window_handle::RawWindowHandle::Wayland(_))
+        );
         let surface = softbuffer::Surface::new(&ctx, window)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("drawing in the window")?;
         let pm = Pixmap::new(1, 1).context("a pixel buffer")?;
-        Ok(Painter { surface, pm })
+        Ok(Painter { paced, surface, pm })
     }
 
     pub fn draw(&mut self, c: &Canvas, fonts: &mut Fonts, window: &Window) -> Result<()> {

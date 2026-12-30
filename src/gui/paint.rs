@@ -128,6 +128,12 @@ pub struct Canvas {
     /// Drawing outside this is dropped (fills, text and images; other
     /// shapes are drawn in an order that covers what spills).
     pub clip: Rect,
+    /// Black and white only (see `contrast`).
+    pub high_contrast: bool,
+    /// Outlines' thickness in high contrast.
+    pub line: f32,
+    /// In high contrast, what's been filled so far: where, and whether white.
+    shades: Vec<(Rect, bool)>,
 }
 
 impl Canvas {
@@ -137,6 +143,9 @@ impl Canvas {
             background: Rgba(0, 0, 0, 255),
             cmds: Vec::new(),
             clip: Rect::default(),
+            high_contrast: false,
+            line: 1.0,
+            shades: Vec::new(),
         }
     }
 
@@ -144,6 +153,7 @@ impl Canvas {
     pub fn begin(&mut self, w: u32, h: u32) {
         self.size = (w, h);
         self.cmds.clear();
+        self.shades.clear();
         self.reset_clip();
     }
 
@@ -165,17 +175,24 @@ impl Canvas {
 
     pub fn clear(&mut self, c: Rgba) {
         self.cmds.clear();
-        self.background = c;
+        self.shades.clear();
+        self.background = if self.high_contrast { BLACK } else { c };
     }
 
     pub fn fill(&mut self, r: Rect, c: Rgba) {
         let r = r.intersect(&self.clip);
+        if self.high_contrast {
+            return self.contrast_fill(r, c);
+        }
         if c.3 > 0 && r.w > 0.0 && r.h > 0.0 {
             self.cmds.push(Cmd::Fill(r, c));
         }
     }
 
     pub fn rrect(&mut self, r: Rect, radius: f32, c: Rgba) {
+        if self.high_contrast {
+            return self.fill(r, c);
+        }
         if c.3 > 0 && r.w > 0.0 && r.h > 0.0 {
             self.cmds.push(Cmd::Round {
                 r,
@@ -188,6 +205,7 @@ impl Canvas {
 
     /// A rounded outline `width` thick, inside `r`.
     pub fn rrect_stroke(&mut self, r: Rect, radius: f32, width: f32, c: Rgba) {
+        let c = self.ink_at(r.x + r.w / 2.0, r.y + r.h / 2.0, c);
         if c.3 > 0 && r.w > 0.0 && r.h > 0.0 {
             self.cmds.push(Cmd::Round {
                 r,
@@ -200,6 +218,7 @@ impl Canvas {
 
     /// A straight line, `width` thick.
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, c: Rgba) {
+        let c = self.ink_at((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, c);
         if c.3 > 0 {
             self.cmds.push(Cmd::Line { a, b, width, c });
         }
@@ -220,11 +239,89 @@ impl Canvas {
     }
 
     pub fn glyph(&mut self, key: CacheKey, x: i32, y: i32, c: Rgba) {
+        let c = self.ink_at(x as f32 + 1.0, y as f32 - 2.0, c);
         if c.3 > 0 {
             let clip = self.clip;
             self.cmds.push(Cmd::Glyph { key, x, y, c, clip });
         }
     }
+}
+
+impl Canvas {
+    /// Something drawn in the text's colour (an underline): in high
+    /// contrast, the opposite of what's under it.
+    pub fn ink(&mut self, r: Rect, c: Rgba) {
+        let c = self.ink_at(r.x + r.w / 2.0, r.y + r.h / 2.0, c);
+        let r = r.intersect(&self.clip);
+        if c.3 > 0 && r.w > 0.0 && r.h > 0.0 {
+            self.cmds.push(Cmd::Fill(r, c));
+        }
+    }
+
+    /// The colour to draw text or lines in at (x, y).
+    fn ink_at(&self, x: f32, y: f32, c: Rgba) -> Rgba {
+        if !self.high_contrast || c.3 == 0 {
+            return c;
+        }
+        if self.white_at(x, y) { BLACK } else { WHITE }
+    }
+
+    /// Whether what's been filled at (x, y) is white.
+    fn white_at(&self, x: f32, y: f32) -> bool {
+        self.shades
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains((x, y)))
+            .is_some_and(|(_, w)| *w)
+    }
+
+    /// High contrast: every fill black or white. Highlights (selection,
+    /// hover, pressed) are the opposite of what's under them; the greys
+    /// that set areas apart get an outline instead.
+    fn contrast_fill(&mut self, r: Rect, c: Rgba) {
+        use super::theme as t;
+        if c.3 == 0 || r.w <= 0.0 || r.h <= 0.0 || rgb(c) == rgb(t::ROW_HOVER) {
+            return;
+        }
+        let highlight = rgb(c) == rgb(t::HOVER)
+            || [t::SELECTED_MSG, t::SIDE_SEL, t::SLAB_HI, CLOSE]
+                .iter()
+                .any(|h| rgb(*h) == rgb(c));
+        let white = if highlight {
+            !self.white_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+        } else {
+            luma(c) > 0.5
+        };
+        self.cmds
+            .push(Cmd::Fill(r, if white { WHITE } else { BLACK }));
+        self.shades.push((r, white));
+        if [t::SIDE, t::BAR, t::SLAB].contains(&c) {
+            let ink = if white { BLACK } else { WHITE };
+            let l = self.line;
+            for e in [
+                Rect::new(r.x, r.y, r.w, l),
+                Rect::new(r.x, r.bottom() - l, r.w, l),
+                Rect::new(r.x, r.y, l, r.h),
+                Rect::new(r.right() - l, r.y, l, r.h),
+            ] {
+                self.cmds.push(Cmd::Fill(e.intersect(&self.clip), ink));
+            }
+        }
+    }
+}
+
+const BLACK: Rgba = Rgba(0, 0, 0, 255);
+const WHITE: Rgba = Rgba(255, 255, 255, 255);
+/// The close button under the pointer.
+pub const CLOSE: Rgba = Rgba::hex(0x8f3b35);
+
+fn rgb(c: Rgba) -> (u8, u8, u8) {
+    (c.0, c.1, c.2)
+}
+
+/// How light a colour is, 0 to 1.
+pub fn luma(c: Rgba) -> f32 {
+    (0.2126 * c.0 as f32 + 0.7152 * c.1 as f32 + 0.0722 * c.2 as f32) / 255.0
 }
 
 /// The corner radius to use for a rectangle.
@@ -251,4 +348,41 @@ pub fn pixmap_from_image(img: &image::DynamicImage, max_w: u32, max_h: u32) -> R
             .unwrap_or(PremultipliedColorU8::TRANSPARENT);
     }
     Ok(pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::theme as t;
+
+    fn colors(c: &Canvas) -> Vec<Rgba> {
+        c.cmds
+            .iter()
+            .map(|cmd| match cmd {
+                Cmd::Fill(_, c) => *c,
+                _ => panic!("only fills here"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn high_contrast_inverts_highlights() {
+        let mut c = Canvas::new();
+        c.high_contrast = true;
+        c.begin(100, 100);
+        c.clear(t::BG);
+        assert_eq!(c.background, BLACK);
+        let r = Rect::new(0.0, 0.0, 50.0, 50.0);
+        c.fill(r, t::SELECTED_MSG);
+        // On white, text and a highlight are black.
+        c.ink(Rect::new(5.0, 5.0, 10.0, 1.0), t::TEXT);
+        c.fill(Rect::new(10.0, 10.0, 5.0, 5.0), t::SELECTED);
+        // Hovering a message shows nothing.
+        c.fill(r, t::ROW_HOVER);
+        assert_eq!(colors(&c), [WHITE, BLACK, BLACK]);
+        // Grey areas: black, outlined.
+        c.cmds.clear();
+        c.fill(Rect::new(60.0, 60.0, 30.0, 30.0), t::SLAB);
+        assert_eq!(colors(&c), [BLACK, WHITE, WHITE, WHITE, WHITE]);
+    }
 }

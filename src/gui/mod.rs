@@ -37,9 +37,6 @@ use paint::Canvas;
 use text::Fonts;
 use view::{Action, Frame, ViewState};
 
-/// A frame while something animates (about 60 per second).
-const FRAME: Duration = Duration::from_millis(16);
-
 pub async fn run(session: Session, opts: crate::tui::Options) -> Result<()> {
     // Fonts load while the session starts.
     let (family, mono) = {
@@ -124,6 +121,15 @@ impl Painter {
         let p = soft::Painter::new(window.clone())?;
         tracing::info!("drawing with the processor");
         Ok((window, Painter::Soft(p)))
+    }
+
+    /// Whether showing a frame waits for the screen: then the next one can
+    /// be asked for right away.
+    fn paced(&self) -> bool {
+        match self {
+            Painter::Gl(p) => p.paced,
+            Painter::Soft(p) => p.paced,
+        }
     }
 
     fn draw(&mut self, c: &Canvas, fonts: &mut Fonts, window: &Window) -> Result<()> {
@@ -311,6 +317,11 @@ impl Gui {
             .map_or(1.0, |s| (s / 14.0).clamp(0.6, 3.0));
         let scale = window.scale_factor() as f32 * zoom;
         self.fonts.scale = scale;
+        let hc = crate::config::high_contrast();
+        self.fonts.high_contrast = hc;
+        self.anims.instant = hc;
+        self.canvas.high_contrast = hc;
+        self.canvas.line = scale.round().max(1.0);
         self.st.maximized = window.is_maximized();
         self.anims.begin_frame();
         let started = Instant::now();
@@ -330,11 +341,26 @@ impl Gui {
 
         let laid = started.elapsed();
         painter.draw(&self.canvas, &mut self.fonts, window)?;
+        let paced = painter.paced();
         tracing::debug!("layout: {laid:?}, frame: {:?}", started.elapsed());
 
         self.app.after_draw();
         self.hovered = self.hit_index();
-        self.next_frame = (self.anims.active || self.st.animating).then(|| Instant::now() + FRAME);
+        // While something moves: the next frame as soon as the screen takes
+        // one; where nothing waits for the screen, at its refresh rate.
+        self.next_frame = None;
+        if self.anims.active || self.st.animating {
+            if paced {
+                window.request_redraw();
+            } else {
+                let hz = window
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map_or(60.0, |mhz| mhz as f64 / 1000.0)
+                    .clamp(24.0, 500.0);
+                self.next_frame = Some(Instant::now() + Duration::from_secs_f64(1.0 / hz));
+            }
+        }
         self.update_cursor();
         Ok(())
     }

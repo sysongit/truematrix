@@ -137,6 +137,8 @@ pub struct Painter {
     /// The texture the batch uses (none yet: any will do).
     bound: Option<glow::Texture>,
     size: (u32, u32),
+    /// Showing a frame waits for the screen (vsync, or the compositor).
+    pub paced: bool,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     /// Last: the surface is on it.
@@ -202,16 +204,21 @@ impl Painter {
             (context, surface)
         };
         let context = context.make_current(&surface).context("starting to draw")?;
-        // On Wayland winit already waits for the compositor, and waiting
-        // here too would hang while the window is hidden.
-        let interval = if matches!(handle, RawWindowHandle::Wayland(_)) {
-            SwapInterval::DontWait
+        // On Wayland winit already waits for the compositor before the
+        // next frame, and waiting here too would hang while the window is
+        // hidden. Elsewhere: vsync.
+        let paced = if matches!(handle, RawWindowHandle::Wayland(_)) {
+            let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+            true
         } else {
-            SwapInterval::Wait(NonZeroU32::MIN)
+            match surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN)) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::info!("no vsync: {e}");
+                    false
+                }
+            }
         };
-        if let Err(e) = surface.set_swap_interval(&context, interval) {
-            tracing::debug!("swap interval: {e}");
-        }
 
         // SAFETY: the context is current on this thread, and stays so.
         let gl = unsafe {
@@ -239,6 +246,7 @@ impl Painter {
             images: HashMap::new(),
             batch: Vec::new(),
             bound: None,
+            paced,
             size: (size.width, size.height),
             surface,
             context,

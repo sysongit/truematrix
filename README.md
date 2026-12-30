@@ -172,8 +172,9 @@ without them.
 (`$XDG_CONFIG_HOME/truematrix/config.toml`, or `--config`) and what's in
 effect; the first time, it writes a commented example. Settings: `data-dir`,
 `images` (auto, caca, graphics, halfblocks, off), `mouse`, `downloads`,
-`keyring`, `interface` (auto, gui, tui), and for the window `font` (messages),
-`font-mono` (everything else), `font-size`, `gpu`. Command-line options and `TRUEMATRIX_*` variables win over the
+`keyring`, `interface` (auto, gui, tui), `reaction` (what `+` adds),
+`high-contrast` (black and white only, in both interfaces), and for the window
+`font` (messages), `font-mono` (everything else), `font-size`, `gpu`. Command-line options and `TRUEMATRIX_*` variables win over the
 file; a misspelled setting is an error that names the valid ones.
 
 ## Building

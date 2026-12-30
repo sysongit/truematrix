@@ -37,6 +37,11 @@ pub struct Settings {
     pub font_size: Option<f32>,
     /// Draw the window with the GPU (default: when there's a real one).
     pub gpu: Option<bool>,
+    /// The reaction `+` adds (an emoji or a `:shortcode:`).
+    pub reaction: Option<String>,
+    /// Black and white only: emphasis by bold, italics and inverted
+    /// colours.
+    pub high_contrast: Option<bool>,
 }
 
 /// Which interface to open.
@@ -69,6 +74,16 @@ impl Interface {
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
+
+/// The reaction `+` adds.
+pub fn reaction() -> &'static str {
+    get().reaction.as_deref().unwrap_or("👍")
+}
+
+/// Black and white only.
+pub fn high_contrast() -> bool {
+    get().high_contrast.unwrap_or(false)
+}
 
 /// The loaded settings (defaults until `load` ran).
 pub fn get() -> &'static Settings {
@@ -104,6 +119,10 @@ fn read(path: &Path) -> Result<Settings> {
         toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
     s.data_dir = s.data_dir.map(expand_home);
     s.downloads = s.downloads.map(expand_home);
+    s.reaction = s
+        .reaction
+        .map(|r| crate::tui::actions::reaction_key(&r))
+        .filter(|r| !r.is_empty());
     Ok(s)
 }
 
@@ -143,6 +162,13 @@ pub const EXAMPLE: &str = r#"# truematrix settings. Everything is optional; remo
 # font = "Inter"
 # font-mono = "JetBrains Mono"
 # font-size = 14
+
+# The reaction + adds to a message: an emoji or a :shortcode:.
+# reaction = "👍"
+
+# Black and white only, in the terminal and the window: what colours set
+# apart is bold, italic or inverted instead.
+# high-contrast = true
 
 # Draw the window with the GPU (OpenGL). Default: when there is one; false:
 # never; true: even if OpenGL is emulated by the processor.

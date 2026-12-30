@@ -18,6 +18,8 @@ pub struct Anims {
     frame: u64,
     /// Something is still moving: draw another frame soon.
     pub active: bool,
+    /// No animation: values jump to where they go.
+    pub instant: bool,
 }
 
 impl Anims {
@@ -28,6 +30,7 @@ impl Anims {
             dt: 0.0,
             frame: 0,
             active: false,
+            instant: false,
         }
     }
 
@@ -58,6 +61,10 @@ impl Anims {
     /// Like `get`, but a new value starts at `start` (to animate in).
     pub fn get_from(&mut self, id: u64, start: f32, target: f32, speed: f32) -> f32 {
         let frame = self.frame;
+        if self.instant {
+            self.values.insert(id, (target, frame));
+            return target;
+        }
         let e = self.values.entry(id).or_insert((start, frame));
         let first = e.1 == frame && e.0 == start;
         e.1 = frame;

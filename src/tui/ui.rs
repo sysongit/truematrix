@@ -71,6 +71,43 @@ pub mod theme {
 pub(crate) const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    draw_all(f, app);
+    if crate::config::high_contrast() {
+        high_contrast(f.buffer_mut());
+    }
+}
+
+/// Black and white only: a coloured background becomes inverted text,
+/// coloured text bold, dim text italic. Image cells stay as they are.
+// Image widgets still mark their cells with the old `skip`.
+#[allow(deprecated)]
+fn high_contrast(buf: &mut ratatui::buffer::Buffer) {
+    let plain = |c: Color| matches!(c, Color::Reset | Color::Black);
+    let light = |c: Color| matches!(c, Color::Reset | Color::White | Color::Gray);
+    for cell in buf.content.iter_mut() {
+        let skipped =
+            cell.skip || matches!(cell.diff_option, ratatui::buffer::CellDiffOption::Skip);
+        if skipped || matches!(cell.symbol(), "▀" | "▄") {
+            continue;
+        }
+        let mut m = cell.modifier;
+        if !plain(cell.bg) {
+            m.toggle(Modifier::REVERSED);
+        }
+        if !light(cell.fg) && !plain(cell.fg) {
+            m.insert(Modifier::BOLD);
+        }
+        if m.contains(Modifier::DIM) || cell.fg == Color::DarkGray {
+            m.remove(Modifier::DIM);
+            m.insert(Modifier::ITALIC);
+        }
+        cell.modifier = m;
+        cell.fg = Color::White;
+        cell.bg = Color::Black;
+    }
+}
+
+fn draw_all(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
 
@@ -216,7 +253,10 @@ fn draw_rule(f: &mut Frame, app: &App, area: Rect) {
         (format!("{hint} (C-g cancels)"), Style::new().yellow())
     } else if app.selecting() {
         (
-            "message: r reply, t thread, e edit, d delete, + 👍, a react, i info, s save, o open, Esc".to_owned(),
+            format!(
+                "message: r reply, t thread, e edit, d delete, + {}, a react, i info, s save, o open, Esc",
+                crate::config::reaction()
+            ),
             Style::new().yellow(),
         )
     } else {
@@ -1020,7 +1060,13 @@ fn event_lines(
             } else {
                 Style::new()
             };
-            spans.push(Span::styled(format!("{key} {count}"), style));
+            // Only a count when there's more than one.
+            let text = if *count > 1 {
+                format!("{key} {count}")
+            } else {
+                key.clone()
+            };
+            spans.push(Span::styled(text, style));
             spans.push(Span::raw("  "));
         }
         lines.push(row(spans));
@@ -1254,7 +1300,7 @@ fn help_lines() -> Vec<Line<'static>> {
         section(
             title,
             rows.iter()
-                .map(|(k, d)| (k.to_string(), d.to_string()))
+                .map(|(k, d)| (k.to_string(), d.replace("👍", crate::config::reaction())))
                 .collect(),
         );
     }
@@ -1301,6 +1347,28 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_contrast_is_black_and_white() {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 4, 1));
+        buf[(0, 0)].set_symbol("a").set_fg(Color::Cyan);
+        buf[(1, 0)].set_symbol("b").set_bg(Color::Indexed(236));
+        buf[(2, 0)].set_symbol("c").set_fg(Color::DarkGray);
+        buf[(3, 0)]
+            .set_symbol("▀")
+            .set_fg(Color::Red)
+            .set_bg(Color::Blue);
+        high_contrast(&mut buf);
+        let c = |x: u16| &buf[(x, 0)];
+        assert!(c(0).modifier.contains(Modifier::BOLD));
+        assert!(c(1).modifier.contains(Modifier::REVERSED));
+        assert!(c(2).modifier.contains(Modifier::ITALIC));
+        for x in 0..3 {
+            assert_eq!((c(x).fg, c(x).bg), (Color::White, Color::Black));
+        }
+        // An image's half block keeps its colours.
+        assert_eq!((c(3).fg, c(3).bg), (Color::Red, Color::Blue));
+    }
     use crate::render::{Event, Warning};
 
     fn ev(warning: Option<Warning>, read: Option<bool>) -> Event {
